@@ -1,0 +1,16 @@
+# AuxiliaryOS as a DroidVM (crosvm on Gunyah) guest, loaded directly by crosvm.
+# Base: qemu_defconfig; adds f2fs/ntfs for the VHDX-on-f2fs disk, drops selftests.
+# CONFIG_FULL is not set
+CONFIG_QEMU=y
+CONFIG_GPIO_PL061=y
+CONFIG_VIRTIO_IOMMU=y
+CONFIG_SCSI_VIRTIO=y
+# CONFIG_SELFTEST is not set
+# CONFIG_FULL_SELFTEST is not set
+CONFIG_FAT_FS=y
+CONFIG_EXT4_FS=y
+CONFIG_F2FS_FS=y
+CONFIG_NTFS_FS=y
+CONFIG_EXFAT_FS=y
+CONFIG_ISO9660_FS=y
+CONFIG_VIRTIO_FS=y
