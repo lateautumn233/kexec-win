@@ -1,0 +1,414 @@
+From b46b75547d1a69ad6304097ee6c3b621f9161269 Mon Sep 17 00:00:00 2001
+From: lateautumn233 <lateautumn233@foxmail.com>
+Date: Sun, 6 Dec 2026 06:40:30 +1100
+Subject: [PATCH 14/14] debug: UEFI handoff diagnostics (not for upstream)
+
+efi_dump_memory_map, efi_trace_runtime_map, efi_kernel_probe=TIMESTAMP,RVA
+[r|p[A.B.C]|jTARGET:A.B.C] (PSCI SYSTEM_OFF/RESET stubs and a CPU_ON
+reporter in the staged kernel), and log lines for the native console
+mapping, PL011 window misses, routed exceptions and the retained state.
+---
+ kernel/uefi/domain/physical-map.c           |  72 ++++++++
+ kernel/uefi/execution/arm64/native-serial.c |  10 +-
+ kernel/uefi/execution/arm64/serial-window.c |  16 +-
+ kernel/uefi/execution/arm64/thread-state.c  |  10 ++
+ kernel/uefi/execution/boot-exit-backend.c   | 187 ++++++++++++++++++++
+ kernel/uefi/execution/retained-activation.c |   6 +
+ 6 files changed, 298 insertions(+), 3 deletions(-)
+
+diff --git a/kernel/uefi/domain/physical-map.c b/kernel/uefi/domain/physical-map.c
+index 6e642b879..1c43fb720 100644
+--- a/kernel/uefi/domain/physical-map.c
++++ b/kernel/uefi/domain/physical-map.c
+@@ -7,6 +7,8 @@
+ #include<kernel/mm/memory.h>
+ #include<kernel/core/kexec.h>
+ #include<kernel/firmware/efi-rt.h>
++#include<kernel/core/cmdline.h>
++#include<kernel/core/log.h>
+ 
+ /* Host RAM the host is not using, kept as a run of its own until it is cut into blocks. */
+ #define EFI_MAP_HOST_FREE efi_max_memory_type
+@@ -237,7 +239,77 @@ bool efi_domain_map_key_current(efi_domain*domain,uintn_t key){
+ 	return domain&&key==map_key();
+ }
+ 
++/* efi_trace_runtime_map: log every RUNTIME descriptor that appears or goes
++ * away between two memory map walks. A loader builds its runtime virtual map
++ * from an early GetMemoryMap and matches it against the final one at
++ * ExitBootServices (winload counts each mismatch as a missed mapping and
++ * passes the early map to SetVirtualAddressMap). */
++static bool trace_runtime_map;
++static mutex efi_map_trace_lock=mutex_initiator("efi-rt-map-trace");
++REGISTER_CMDLINE(efi_trace_runtime_map){
++	.key="efi_trace_runtime_map",
++	.type=cmd_cb_bool,
++	.target.boolean=&trace_runtime_map,
++	.val_len=sizeof(trace_runtime_map),
++};
++
++#define RT_TRACE_MAX 128
++typedef struct rt_trace_entry{
++	uint64_t physical,pages,attribute;
++	uint32_t type;
++}rt_trace_entry;
++static rt_trace_entry rt_previous[RT_TRACE_MAX],rt_current[RT_TRACE_MAX];
++static size_t rt_previous_count,rt_current_count;
++static unsigned rt_walks;
++
++typedef struct rt_trace_forward{
++	efi_memory_map_emit emit;
++	void*data;
++}rt_trace_forward;
++
++static int rt_trace_emit(const efi_memory_descriptor*descriptor,size_t index,void*data){
++	rt_trace_forward*forward=data;
++	if((descriptor->attribute&EFI_MEMORY_RUNTIME)&&rt_current_count<RT_TRACE_MAX)
++		rt_current[rt_current_count++]=(rt_trace_entry){
++			descriptor->physical_start.uintn,descriptor->pages,descriptor->attribute,descriptor->type};
++	return forward->emit(descriptor,index,forward->data);
++}
++
++static bool rt_trace_has(const rt_trace_entry*set,size_t count,const rt_trace_entry*entry){
++	for(size_t i=0;i<count;i++)
++		if(set[i].physical==entry->physical&&set[i].pages==entry->pages&&
++			set[i].type==entry->type&&set[i].attribute==entry->attribute)return true;
++	return false;
++}
++
++static void rt_trace_finish(void){
++	rt_walks++;
++	if(rt_walks>1)for(size_t i=0;i<rt_current_count;i++)if(!rt_trace_has(rt_previous,rt_previous_count,rt_current+i))
++		log_info("rt-map walk %u: + type %u phys %#llx pages %#llx attr %#llx",rt_walks,rt_current[i].type,
++			(unsigned long long)rt_current[i].physical,(unsigned long long)rt_current[i].pages,
++			(unsigned long long)rt_current[i].attribute);
++	if(rt_walks>1)for(size_t i=0;i<rt_previous_count;i++)if(!rt_trace_has(rt_current,rt_current_count,rt_previous+i))
++		log_info("rt-map walk %u: - type %u phys %#llx pages %#llx attr %#llx",rt_walks,rt_previous[i].type,
++			(unsigned long long)rt_previous[i].physical,(unsigned long long)rt_previous[i].pages,
++			(unsigned long long)rt_previous[i].attribute);
++	memcpy(rt_previous,rt_current,rt_current_count*sizeof(*rt_current));
++	rt_previous_count=rt_current_count;
++}
++
++static efi_status walk_memory_map(efi_domain*domain,efi_memory_map_emit emit,void*data,size_t*count,uintn_t*key);
++
+ efi_status efi_domain_walk_memory_map(efi_domain*domain,efi_memory_map_emit emit,void*data,size_t*count,uintn_t*key){
++	if(!trace_runtime_map)return walk_memory_map(domain,emit,data,count,key);
++	mutex_lock_uninterruptible(&efi_map_trace_lock);
++	rt_trace_forward forward={.emit=emit,.data=data};
++	rt_current_count=0;
++	efi_status status=walk_memory_map(domain,rt_trace_emit,&forward,count,key);
++	if(status==EFI_SUCCESS)rt_trace_finish();
++	mutex_unlock(&efi_map_trace_lock);
++	return status;
++}
++
++static efi_status walk_memory_map(efi_domain*domain,efi_memory_map_emit emit,void*data,size_t*count,uintn_t*key){
+ 	efi_status status=EFI_OUT_OF_RESOURCES;
+ 	if(!domain||!count||!key)return EFI_INVALID_PARAMETER;
+ 	mutex_lock_uninterruptible(&efi_map_snapshot_lock);
+diff --git a/kernel/uefi/execution/arm64/native-serial.c b/kernel/uefi/execution/arm64/native-serial.c
+index 11b9edd39..dbeec05be 100644
+--- a/kernel/uefi/execution/arm64/native-serial.c
++++ b/kernel/uefi/execution/arm64/native-serial.c
+@@ -25,13 +25,21 @@ efi_native_serial*efi_native_serial_create(efi_domain*domain){
+ 	uint64_t address=0;
+ 	tty_mmio_window port={0};
+ 	int error=efi_configuration_console(domain,&address);
+-	if(error)EPRET(error);
++	if(error){
++		log_warn("Runtime %llu: no SPCR console (%d), firmware gets no serial mapping",
++			(unsigned long long)domain->id,error);
++		EPRET(error);
++	}
+ 	efi_native_serial*serial=zalloc(sizeof(*serial));
+ 	if(!serial)EPRET(ENOMEM);
+ 	if(!(serial->endpoint=tty_endpoint_get_by_mmio(address,&port))){
++		log_warn("Runtime %llu: SPCR console %#llx is no host serial port, firmware gets no serial mapping",
++			(unsigned long long)domain->id,(unsigned long long)address);
+ 		free(serial);
+ 		EPRET(ENOENT);
+ 	}
++	log_info("Runtime %llu: console %#llx+%#llx mapped identity as Device memory",
++		(unsigned long long)domain->id,(unsigned long long)port.physical,(unsigned long long)port.length);
+ 	if((error=efi_arm64_cpu_map_device_locked(domain,port.physical,port.length))){
+ 		tty_endpoint_put(serial->endpoint);
+ 		free(serial);
+diff --git a/kernel/uefi/execution/arm64/serial-window.c b/kernel/uefi/execution/arm64/serial-window.c
+index 4d0f7af63..a44333be9 100644
+--- a/kernel/uefi/execution/arm64/serial-window.c
++++ b/kernel/uefi/execution/arm64/serial-window.c
+@@ -266,11 +266,23 @@ bool efi_arm64_serial_fault(efi_execution*image,cpu_context*context){
+ 		operations.read_authorized=efi_arm64_table_read_locked;
+ 		operations.authorize=serial_authorize;
+ 		arm64_stage1_access access=cpu->esr_data.ISS.data_abrt.WnR?ARM64_STAGE1_WRITE:ARM64_STAGE1_READ;
+-		if(arm64_stage1_translate(&state->translation,&operations,state,cpu->far,1,access,&stage,&translated))goto done;
++		int terror=arm64_stage1_translate(&state->translation,&operations,state,cpu->far,1,access,&stage,&translated);
++		if(terror){
++			static unsigned translate_reports;
++			if(translate_reports++<8)log_warn("Runtime %llu: serial probe: far=%#llx untranslated (%d)",
++				(unsigned long long)image->domain->id,(unsigned long long)cpu->far,terror);
++			goto done;
++		}
+ 		physical=(uint64_t)translated.physical;
+ 	}
+ 	efi_serial_window*window=window_for(state,physical);
+-	if(!window)goto done;
++	if(!window){
++		static unsigned miss_reports;
++		if(miss_reports++<8)log_warn("Runtime %llu: serial probe: far=%#llx physical=%#llx native=%d: no port",
++			(unsigned long long)image->domain->id,(unsigned long long)cpu->far,(unsigned long long)physical,
++			(int)state->native_active);
++		goto done;
++	}
+ 	window_access access={.window=window,.delta=physical-cpu->far};
+ 	handled=!arm64_emulate_load_store(cpu,instruction,transfer,&access);
+ 	if(!handled&&!window->reported){
+diff --git a/kernel/uefi/execution/arm64/thread-state.c b/kernel/uefi/execution/arm64/thread-state.c
+index 2239a00d9..fa7f902e5 100644
+--- a/kernel/uefi/execution/arm64/thread-state.c
++++ b/kernel/uefi/execution/arm64/thread-state.c
+@@ -1,6 +1,8 @@
+ /* SPDX-License-Identifier: LGPL-3.0-or-later */
+ 
++#define TAG "efi-exception"
+ #include"thread-state.h"
++#include<kernel/core/log.h>
+ #include"../execution-private.h"
+ #include"cpu-state.h"
+ #include<reference/esr.h>
+@@ -83,6 +85,14 @@ bool efi_arm64_exception_route(efi_execution*image,cpu_context_aarch64*frame){
+ 	}
+ 	syndrome=(syndrome&~(UINT64_C(63)<<26))|((uint64_t)logical<<26);
+ 	if(arm64_emulated_exception_enter(&candidate,&context,syndrome,address)||!valid_stack(image,candidate.level,context.sp))return false;
++	/* Loaders usually spin in their own handler; say what they were given. */
++	static unsigned routed_reports;
++	if(routed_reports<16){
++		routed_reports++;
++		log_warn("Runtime %llu: routed exception to the loader: elr=%#llx esr=%#llx far=%#llx vector=%#llx",
++			(unsigned long long)image->domain->id,(unsigned long long)frame->elr,
++			(unsigned long long)frame->esr,(unsigned long long)frame->far,(unsigned long long)vector);
++	}
+ 	image->arm64_cpu=candidate;
+ 	*frame=context;
+ 	return true;
+diff --git a/kernel/uefi/execution/boot-exit-backend.c b/kernel/uefi/execution/boot-exit-backend.c
+index 2a1b0d704..55ebff9f5 100644
+--- a/kernel/uefi/execution/boot-exit-backend.c
++++ b/kernel/uefi/execution/boot-exit-backend.c
+@@ -7,9 +7,196 @@
+ #include<platform.h>
+ #include"arm64/cpu-state.h"
+ #include"service-trace.h"
++#include<kernel/core/cmdline.h>
++#include<stdlib.h>
++
++/* Print the memory map the loader is handed: a descriptor with the wrong
++ * type or attributes is invisible from the far side of the handoff. */
++static bool dump_memory_map;
++REGISTER_CMDLINE(efi_dump_memory_map){
++	.key="efi_dump_memory_map",
++	.type=cmd_cb_bool,
++	.target.boolean=&dump_memory_map,
++	.val_len=sizeof(dump_memory_map),
++};
++
++typedef struct map_tally{
++	size_t descriptors[16];
++	uint64_t pages[16];
++	uint64_t attributes[16];
++}map_tally;
++
++static int map_emit(const efi_memory_descriptor*descriptor,size_t index,void*data){
++	map_tally*tally=data;
++	unsigned type=(unsigned)descriptor->type;
++	if(type<16){
++		tally->descriptors[type]++;
++		tally->pages[type]+=descriptor->pages;
++		tally->attributes[type]|=descriptor->attribute;
++	}
++	/* Boot-services and loader memory is the bulk and says nothing; every
++	 * other type is worth a line of its own. */
++	if(type!=3&&type!=4&&type!=1&&type!=2)log_info(
++		"MEMMAP %3zu type %2u phys %#llx virt %#llx pages %#llx attr %#llx",index,type,
++		(unsigned long long)descriptor->physical_start.uintn,
++		(unsigned long long)descriptor->virtual_start.uintn,(unsigned long long)descriptor->pages,
++		(unsigned long long)descriptor->attribute);
++	return 0;
++}
++
++static void report_memory_map(efi_domain*domain){
++	if(!dump_memory_map)return;
++	size_t count=0;
++	uintn_t key=0;
++	map_tally tally={0};
++	(void)efi_domain_walk_memory_map(domain,map_emit,&tally,&count,&key);
++	for(unsigned type=0;type<16;type++)if(tally.descriptors[type])log_info(
++		"MEMMAP type %2u: %zu descriptors, %llu MiB, attributes %#llx",type,tally.descriptors[type],
++		(unsigned long long)(tally.pages[type]>>8),(unsigned long long)tally.attributes[type]);
++	log_info("MEMMAP %zu descriptors, key %#llx",count,(unsigned long long)key);
++}
++
++/* "TIMESTAMP,RVA": find the PE image the loader staged whose header carries
++ * TIMESTAMP (the kernel, already in memory at ExitBootServices) and overwrite
++ * RVA with PSCI SYSTEM_OFF. Reaching it powers the VM off, which the host
++ * sees whatever translation regime the kernel runs under. */
++static char kernel_probe[64];
++REGISTER_CMDLINE(efi_kernel_probe){
++	.key="efi_kernel_probe=",
++	.type=cmd_cb_str,
++	.target.ptr=kernel_probe,
++	.val_len=sizeof(kernel_probe),
++};
++
++typedef struct probe_search{
++	uint32_t timestamp;
++	uint64_t found;
++}probe_search;
++
++static int probe_emit(const efi_memory_descriptor*descriptor,size_t index,void*data){
++	(void)index;
++	probe_search*search=data;
++	if(search->found)return 0;
++	if(descriptor->type!=efi_loader_code&&descriptor->type!=efi_loader_data)return 0;
++	for(uint64_t page=0;page<descriptor->pages;page++){
++		uint64_t physical=descriptor->physical_start.uintn+page*UINT64_C(4096);
++		const uint8_t*base=(const void*)mm_phys_to_virt((uintn_t)physical);
++		if(base[0]!='M'||base[1]!='Z')continue;
++		uint32_t pe;
++		memcpy(&pe,base+0x3c,sizeof(pe));
++		if(pe>UINT64_C(4096)-24||memcmp(base+pe,"PE\0\0",4))continue;
++		uint32_t stamp;
++		memcpy(&stamp,base+pe+8,sizeof(stamp));
++		if(stamp!=search->timestamp)continue;
++		search->found=physical;
++		return 0;
++	}
++	return 0;
++}
++
++/* "p" suffix: report instead of stopping. The site's x0..x2 go to PSCI CPU_ON
++ * of CPUs 1..3 as context ids; each wakes with the MMU off at the physical
++ * copy of the second half, waits 250 ms per MPIDR slot so the lines don't
++ * interleave, prints "K<cpu>=<hex>" on the PL011 at 0x6000, and CPU 3 then
++ * powers the VM off. The quad at +0x50 is the physical entry (+0x58).
++ * Source: docs/kernel-probe-report.S. */
++static const uint32_t report_stub[]={
++	UINT32_C(0xaa0003f3),UINT32_C(0xaa0103f4),UINT32_C(0xaa0203f5),UINT32_C(0xaa0303f6),UINT32_C(0xd2800037),UINT32_C(0x52800060),
++	UINT32_C(0x72b88000),UINT32_C(0xaa1703e1),UINT32_C(0x58000182),UINT32_C(0xf10006ff),UINT32_C(0x9a830263),UINT32_C(0xf1000aff),
++	UINT32_C(0x9a830283),UINT32_C(0xf1000eff),UINT32_C(0x9a8302a3),UINT32_C(0xd4000002),UINT32_C(0x910006f7),UINT32_C(0xf10012ff),
++	UINT32_C(0x54fffe61),UINT32_C(0x14000000),UINT32_C(0x00000000),UINT32_C(0x00000000),UINT32_C(0xaa0003f3),UINT32_C(0xd53800b4),
++	UINT32_C(0x92401e94),UINT32_C(0xd53be009),UINT32_C(0xd342fd29),UINT32_C(0x9b147d29),UINT32_C(0xd53be04a),UINT32_C(0x8b09014a),
++	UINT32_C(0xd53be04b),UINT32_C(0xeb0a017f),UINT32_C(0x54ffffc3),UINT32_C(0xd28c000c),UINT32_C(0x5280014d),UINT32_C(0xb900018d),
++	UINT32_C(0x5280096d),UINT32_C(0xb900018d),UINT32_C(0x1100c28d),UINT32_C(0xb900018d),UINT32_C(0x528007ad),UINT32_C(0xb900018d),
++	UINT32_C(0xd280078e),UINT32_C(0x9ace266f),UINT32_C(0x92400def),UINT32_C(0xf10029ff),UINT32_C(0x9100c1f0),UINT32_C(0x91015df1),
++	UINT32_C(0x9a91320f),UINT32_C(0xb900018f),UINT32_C(0xf10011ce),UINT32_C(0x54ffff05),UINT32_C(0x5280014d),UINT32_C(0xb900018d),
++	UINT32_C(0xf1000e9f),UINT32_C(0x54000121),UINT32_C(0xd53be04a),UINT32_C(0x8b09014a),UINT32_C(0xd53be04b),UINT32_C(0xeb0a017f),
++	UINT32_C(0x54ffffc3),UINT32_C(0x52800100),UINT32_C(0x72b08000),UINT32_C(0xd4000002),UINT32_C(0xd503207f),UINT32_C(0x17ffffff),
++};
++#define REPORT_STUB_ENTRY_LITERAL 0x50
++#define REPORT_STUB_ENTRY 0x58
++
++static void install_kernel_probe(efi_domain*domain){
++	if(!kernel_probe[0])return;
++	char*end;
++	probe_search search={.timestamp=(uint32_t)strtoul(kernel_probe,&end,0)};
++	uint64_t rva=*end==','?strtoull(end+1,&end,0):0;
++	size_t count=0;
++	uintn_t key=0;
++	(void)efi_domain_walk_memory_map(domain,probe_emit,&search,&count,&key);
++	if(!search.found){
++		log_warn("kernel probe: no staged image with timestamp %#x",search.timestamp);
++		return;
++	}
++	/* RVA[,RVA...]; an "r" suffix makes that site SYSTEM_RESET instead, so
++	 * one boot tells two sites apart (crosvm logs shutdown vs reset). */
++	while(rva){
++		bool reset=*end=='r',report=*end=='p';
++		if(*end=='j'){
++			/* "RVAjTARGET:A.B.C": move xA, xB, xC to x0..x2 and branch to TARGET
++			 * (another probe, e.g. a reporter at an 8-byte aligned site) */
++			uint64_t target=strtoull(end+1,&end,0);
++			uint32_t jump[4]={UINT32_C(0xaa0003e0),UINT32_C(0xaa0103e1),UINT32_C(0xaa0203e2),0};
++			if(*end==':')end++;
++			for(int slot=0;slot<3&&*end>='0'&&*end<='9';slot++){
++				unsigned long reg=strtoul(end,&end,10);
++				if(reg<31)jump[slot]=UINT32_C(0xaa0003e0)|(uint32_t)reg<<16|(uint32_t)slot;
++				if(*end=='.')end++;
++			}
++			int64_t delta=(int64_t)(target-(rva+12))/4;
++			jump[3]=UINT32_C(0x14000000)|((uint32_t)delta&0x3ffffff);
++			uint32_t*site=(void*)mm_phys_to_virt((uintn_t)(search.found+rva));
++			log_info("kernel probe: +%#llx replaces %08x with %08x %08x %08x %08x",
++				(unsigned long long)rva,*site,jump[0],jump[1],jump[2],jump[3]);
++			memcpy(site,jump,sizeof(jump));
++			cache_wb_data(site,sizeof(jump));
++			cache_inv_ins(site,sizeof(jump));
++			rva=*end==','?strtoull(end+1,&end,0):0;
++			continue;
++		}
++		uint64_t physical=search.found+rva;
++		uint32_t*site=(void*)mm_phys_to_virt((uintn_t)physical);
++		if(report){
++			log_info("kernel probe: image %#x at %#llx, reporter at +%#llx replaces %08x",search.timestamp,
++				(unsigned long long)search.found,(unsigned long long)rva,*site);
++			memcpy(site,report_stub,sizeof(report_stub));
++			uint64_t entry=physical+REPORT_STUB_ENTRY;
++			memcpy((uint8_t*)site+REPORT_STUB_ENTRY_LITERAL,&entry,sizeof(entry));
++			end++;
++			/* "pA.B.C": report xA, xB, xC instead of x0..x2 (the stub's first three
++			 * words are "mov x19..x21, xN" = orr xD, xzr, xN) */
++			for(int slot=0;slot<3&&*end>='0'&&*end<='9';slot++){
++				unsigned long reg=strtoul(end,&end,10);
++				if(reg<31)site[slot]=UINT32_C(0xaa0003e0)|(uint32_t)reg<<16|(uint32_t)(19+slot);
++				if(*end=='.')end++;
++			}
++			log_info("kernel probe: reporting %08x %08x %08x",site[0],site[1],site[2]);
++			cache_wb_data(site,sizeof(report_stub));
++			cache_inv_ins(site,sizeof(report_stub));
++			rva=*end==','?strtoull(end+1,&end,0):0;
++			continue;
++		}
++		log_info("kernel probe: image %#x at %#llx, %s at +%#llx replaces %08x",search.timestamp,
++			(unsigned long long)search.found,reset?"SYSTEM_RESET":"SYSTEM_OFF",
++			(unsigned long long)rva,*site);
++		const uint32_t stub[]={
++			reset?UINT32_C(0x52800120):UINT32_C(0x52800100), /* movz w0,#9 or #8 */
++			UINT32_C(0x72b08000), /* movk w0,#0x8400,lsl #16 */
++			UINT32_C(0xd4000002), /* hvc #0 */
++			UINT32_C(0x14000000), /* b . */
++		};
++		memcpy(site,stub,sizeof(stub));
++		cache_wb_data(site,sizeof(stub));
++		cache_inv_ins(site,sizeof(stub));
++		if(reset)end++;
++		rva=*end==','?strtoull(end+1,&end,0):0;
++	}
++}
+ 
+ static int prepare(kexec_plan*plan,void*context){
+ 	efi_boot_exit*exit=context;
++	report_memory_map(exit->image->domain);
++	install_kernel_probe(exit->image->domain);
+ 	exit->scheduler=sched_handoff_prepare();
+ 	if(!exit->scheduler)return errno?:ENOMEM;
+ 	exit->cpus=cpu_shutdown_prepare();
+diff --git a/kernel/uefi/execution/retained-activation.c b/kernel/uefi/execution/retained-activation.c
+index 08d02216a..bfd776aa2 100644
+--- a/kernel/uefi/execution/retained-activation.c
++++ b/kernel/uefi/execution/retained-activation.c
+@@ -167,5 +167,11 @@ bool efi_execution_retained_activate(efi_retained_binding*binding){
+ 	cache_wb_data(binding->runtime_alias,sizeof(*binding->runtime_alias));
+ 	cache_wb_data(state,mm_pinned_size(binding->runtime->data));
+ 	binding->phase=EFI_RETAINED_BINDING_ACTIVE;
++	/* The handoff leaves no way to ask the Runtime anything: print where its
++	 * state lives so the record (phase first of all) can be read from the
++	 * host's view of guest memory after the machine has changed hands. */
++	log_info("EFI retained state at %#llx (phase at +4), system %#llx, runtime %#llx",
++		(unsigned long long)mm_pinned_phys(binding->runtime->data),
++		(unsigned long long)state->system,(unsigned long long)state->runtime);
+ 	return true;
+ }
+-- 
+2.53.0
+

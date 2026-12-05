@@ -1,0 +1,512 @@
+From 20d51687d6eb433bc8340bbe755d90ad78aa631b Mon Sep 17 00:00:00 2001
+From: lateautumn233 <lateautumn233@foxmail.com>
+Date: Sun, 6 Dec 2026 06:40:30 +1100
+Subject: [PATCH 6/7] dm: partition-scanned mapped devices, a control node and
+ vhdmap
+
+dm_create_flags() can ask for a partition scan (a mapped device holding a
+whole virtual disk); kernel/drivers/storage/dm/control.c lets userspace
+build such a device from a sector table; user/vhdmap maps a fixed or
+dynamic VHDX file on f2fs (winf2fs bootdisk.c) through it, so the virtual
+disk's ESP and NTFS partitions appear as block devices.
+---
+ include/kernel/storage/device-mapper.h |   1 +
+ include/stdc/linux/aux-dm.h            |  45 ++++++
+ kernel/drivers/storage/dm/Makefile     |   1 +
+ kernel/drivers/storage/dm/control.c    | 104 ++++++++++++++
+ kernel/drivers/storage/dm/core.c       |  10 +-
+ kernel/fs/kifs/Makefile                |   2 +-
+ kernel/fs/kifs/contents.h              |   1 +
+ user/Makefile                          |   1 +
+ user/vhdmap/Makefile                   |   9 ++
+ user/vhdmap/bootdisk.c                 |   3 +
+ user/vhdmap/f2fs-core.c                |   3 +
+ user/vhdmap/main.c                     | 182 +++++++++++++++++++++++++
+ 12 files changed, 358 insertions(+), 4 deletions(-)
+ create mode 100644 include/stdc/linux/aux-dm.h
+ create mode 100644 kernel/drivers/storage/dm/control.c
+ create mode 100644 user/vhdmap/Makefile
+ create mode 100644 user/vhdmap/bootdisk.c
+ create mode 100644 user/vhdmap/f2fs-core.c
+ create mode 100644 user/vhdmap/main.c
+
+diff --git a/include/kernel/storage/device-mapper.h b/include/kernel/storage/device-mapper.h
+index 4ba94d7a6..071477e69 100644
+--- a/include/kernel/storage/device-mapper.h
++++ b/include/kernel/storage/device-mapper.h
+@@ -61,6 +61,7 @@ extern void dm_target_zero(dm_target*target,sector_t start,sector_t length);
+  * may be NULL. A writable device needs every linear target's device writable.
+  */
+ extern int dm_create(const char*label,const dm_target*targets,size_t count,bool read_only,gendisk**out);
++extern int dm_create_flags(const char*label,const dm_target*targets,size_t count,bool read_only,bool partitions,gendisk**out);
+ /* Remove a device made by dm_create(); EBUSY while it is open. */
+ extern int dm_remove(gendisk*disk);
+ 
+diff --git a/include/stdc/linux/aux-dm.h b/include/stdc/linux/aux-dm.h
+new file mode 100644
+index 000000000..4f9b51317
+--- /dev/null
++++ b/include/stdc/linux/aux-dm.h
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: LGPL-3.0-or-later */
++
++#ifndef LINUX_AUX_DM_H
++#define LINUX_AUX_DM_H
++
++#include<stdint.h>
++#include<sys/ioctl.h>
++
++#define AUX_DM_CONTROL_VERSION 1U
++#define AUX_DM_NAME_MAX 32U
++#define AUX_DM_TARGETS_MAX 65536U
++
++/* The device rejects writes. */
++#define AUX_DM_READ_ONLY (1U<<0)
++/* Scan the new device for a partition table (it holds a whole virtual disk). */
++#define AUX_DM_PARTITIONS (1U<<1)
++
++#define AUX_DM_TARGET_ZERO 0U
++#define AUX_DM_TARGET_LINEAR 1U
++
++/* Sectors are 512 bytes; linear targets map onto aux_dm_request.device at offset. */
++typedef struct aux_dm_target{
++	uint64_t start;
++	uint64_t length;
++	uint64_t offset;
++	uint32_t type;
++	uint32_t reserved;
++}aux_dm_target;
++
++/* /dev/mapper-control: create fills @name with dm-N, remove takes it. */
++typedef struct aux_dm_request{
++	uint32_t version;
++	uint32_t flags;
++	char device[AUX_DM_NAME_MAX];
++	char label[AUX_DM_NAME_MAX];
++	char name[AUX_DM_NAME_MAX];
++	uint64_t targets;
++	uint32_t count;
++	uint32_t reserved;
++}aux_dm_request;
++
++#define AUX_DM_CREATE _IOWR('D',0x60,aux_dm_request)
++#define AUX_DM_REMOVE _IOW('D',0x61,aux_dm_request)
++
++#endif
+diff --git a/kernel/drivers/storage/dm/Makefile b/kernel/drivers/storage/dm/Makefile
+index 77337e6ba..a757cbb3d 100644
+--- a/kernel/drivers/storage/dm/Makefile
++++ b/kernel/drivers/storage/dm/Makefile
+@@ -1,5 +1,6 @@
+ target-kernel-drivers-storage-dm += $(O)/kernel/drivers/storage/dm/core.c.o
+ target-kernel-drivers-storage-dm += $(O)/kernel/drivers/storage/dm/targets.c.o
+ target-kernel-drivers-storage-dm += $(O)/kernel/drivers/storage/dm/android-super.c.o
++target-kernel-drivers-storage-dm += $(O)/kernel/drivers/storage/dm/control.c.o
+ $(O)/kernel/drivers/storage/dm/builtin.a: $(target-kernel-drivers-storage-dm)
+ target-kernel-drivers-storage += $(O)/kernel/drivers/storage/dm/builtin.a
+diff --git a/kernel/drivers/storage/dm/control.c b/kernel/drivers/storage/dm/control.c
+new file mode 100644
+index 000000000..8b423fe08
+--- /dev/null
++++ b/kernel/drivers/storage/dm/control.c
+@@ -0,0 +1,104 @@
++/* SPDX-License-Identifier: LGPL-3.0-or-later
++ *
++ * /dev/mapper-control: build a device mapper device from a linear/zero table
++ * supplied by user space (for example a VHDX on a file system, mapped onto
++ * the raw volume by a tool that knows the file and image formats).
++ */
++
++#define TAG "dm"
++#include<errno.h>
++#include<defines.h>
++#include<stdlib.h>
++#include<string.h>
++#include<kernel/core/log.h>
++#include<kernel/core/sections.h>
++#include<kernel/core/initdata.h>
++#include<kernel/fs/filesystem.h>
++#include<kernel/fs/devtmpfs.h>
++#include<kernel/mm/vma.h>
++#include<kernel/storage/block.h>
++#include<kernel/storage/device-mapper.h>
++#include<linux/aux-dm.h>
++#include<sys/stat.h>
++
++static void release_targets(dm_target*targets,size_t count){
++	for(size_t i=0;i<count;i++)
++		if(targets[i].type&&targets[i].type->release)targets[i].type->release(&targets[i]);
++}
++
++static int control_create(aux_dm_request*request,mm_struct*mm){
++	if(!request->count||request->count>AUX_DM_TARGETS_MAX)return EINVAL;
++	if(request->flags&~(AUX_DM_READ_ONLY|AUX_DM_PARTITIONS))return EINVAL;
++	aux_dm_target*table=malloc((size_t)request->count*sizeof(*table));
++	dm_target*targets=calloc(request->count,sizeof(*targets));
++	int error=table&&targets?0:ENOMEM;
++	if(!error&&(request->targets>UINTN_MAX||mm_copy_from_user(
++		mm,table,(uintn_t)request->targets,(size_t)request->count*sizeof(*table)
++	)))error=EFAULT;
++	gendisk*device=NULL;
++	if(!error){
++		device=blk_disk_get_by_name(request->device);
++		if(!device)error=ENODEV;
++	}
++	size_t built=0;
++	for(;!error&&built<request->count;built++){
++		const aux_dm_target*t=table+built;
++		if(t->type==AUX_DM_TARGET_ZERO)dm_target_zero(&targets[built],t->start,t->length);
++		else if(t->type==AUX_DM_TARGET_LINEAR){
++			/* each linear target holds its own reference */
++			gendisk*ref=blk_disk_get_by_name(request->device);
++			if(!ref){error=ENODEV;break;}
++			if((error=dm_target_linear(&targets[built],t->start,t->length,ref,t->offset))){
++				blk_disk_put(ref);
++				break;
++			}
++		}else error=EINVAL;
++	}
++	gendisk*disk=NULL;
++	if(!error)error=dm_create_flags(
++		request->label[0]?request->label:NULL,targets,request->count,
++		!!(request->flags&AUX_DM_READ_ONLY),!!(request->flags&AUX_DM_PARTITIONS),&disk
++	);
++	if(error)release_targets(targets,built);
++	else{
++		strlcpy(request->name,disk->name,sizeof(request->name));
++		log_info("%s: %u targets over %s, %"FMT_U64" MiB",disk->name,request->count,request->device,
++			(uint64_t)(disk->capacity/2048U));
++	}
++	if(device)blk_disk_put(device);
++	free(targets);
++	free(table);
++	return error;
++}
++
++static int control_remove(aux_dm_request*request){
++	gendisk*disk=blk_disk_get_by_name(request->name);
++	if(!disk)return ENODEV;
++	blk_disk_put(disk);
++	return dm_remove(disk);
++}
++
++static int control_ioctl(file*fo,uint64_t command,uint64_t value,mm_struct*mm,intn_t*result){
++	(void)fo;
++	if(!mm||!result||value>UINTN_MAX)return EFAULT;
++	*result=0;
++	if(command!=AUX_DM_CREATE&&command!=AUX_DM_REMOVE)return ENOTTY;
++	aux_dm_request request;
++	if(mm_copy_from_user(mm,&request,(uintn_t)value,sizeof(request)))return EFAULT;
++	if(request.version!=AUX_DM_CONTROL_VERSION)return EPROTONOSUPPORT;
++	request.device[sizeof(request.device)-1]=0;
++	request.label[sizeof(request.label)-1]=0;
++	request.name[sizeof(request.name)-1]=0;
++	int error=command==AUX_DM_CREATE?control_create(&request,mm):control_remove(&request);
++	if(!error&&command==AUX_DM_CREATE&&mm_copy_to_user(mm,(uintn_t)value,&request,sizeof(request)))error=EFAULT;
++	return error;
++}
++
++static const file_operations control_operations={.ioctl=control_ioctl};
++
++static void dm_control_init(void){
++	int error=devfs_register("mapper-control",FILE_CHAR,makedev(10,236),0600,&control_operations,NULL);
++	if(error)log_warn("cannot register /dev/mapper-control: %s",strerror(error));
++}
++
++KERNEL_CONSTRUCTOR(dm_control_init);
+diff --git a/kernel/drivers/storage/dm/core.c b/kernel/drivers/storage/dm/core.c
+index d635115de..1bff0a606 100644
+--- a/kernel/drivers/storage/dm/core.c
++++ b/kernel/drivers/storage/dm/core.c
+@@ -140,7 +140,7 @@ static int dm_check_table(const dm_target*targets,size_t count,bool read_only,un
+ 	return 0;
+ }
+ 
+-int dm_create(const char*label,const dm_target*targets,size_t count,bool read_only,gendisk**out){
++int dm_create_flags(const char*label,const dm_target*targets,size_t count,bool read_only,bool partitions,gendisk**out){
+ 	dm_device*dm=NULL;
+ 	unsigned index,block;
+ 	sector_t capacity;
+@@ -170,8 +170,8 @@ int dm_create(const char*label,const dm_target*targets,size_t count,bool read_on
+ 	dm->disk.logical_block_size=block;
+ 	dm->disk.physical_block_size=block;
+ 	dm->disk.read_only=read_only;
+-	/* As Linux dm, a mapped device is not scanned for a partition table. */
+-	dm->disk.no_partition_scan=true;
++	/* As Linux dm, a mapped device is not scanned for a partition table unless asked (a whole virtual disk). */
++	dm->disk.no_partition_scan=!partitions;
+ 	dm->disk.queue=&dm->queue;
+ 	dm->disk.ops=&dm_ops;
+ 	dm->disk.private=dm;
+@@ -187,6 +187,10 @@ int dm_create(const char*label,const dm_target*targets,size_t count,bool read_on
+ 	return 0;
+ }
+ 
++int dm_create(const char*label,const dm_target*targets,size_t count,bool read_only,gendisk**out){
++	return dm_create_flags(label,targets,count,read_only,false,out);
++}
++
+ int dm_remove(gendisk*disk){
+ 	dm_device*dm=disk?disk->private:NULL;
+ 	int r;
+diff --git a/kernel/fs/kifs/Makefile b/kernel/fs/kifs/Makefile
+index cb3722f67..388285337 100644
+--- a/kernel/fs/kifs/Makefile
++++ b/kernel/fs/kifs/Makefile
+@@ -4,7 +4,7 @@ kifs-programs := esysmgr busmgr confd logd pkgd bootd ktools nettools desktopd \
+ 	terminal mount-manager settings confmgr bootmenu \
+ 	abootimg acpi boot-linux clipboard pointer-test \
+ 	system-monitor regedit registry-editor boot-config toolbox \
+-	ldso scriptd confctl
++	ldso scriptd confctl vhdmap
+ ifeq ($(ARCH),arm64)
+ 	kifs-programs += virt-vmm
+ endif
+diff --git a/kernel/fs/kifs/contents.h b/kernel/fs/kifs/contents.h
+index 17937870d..4a0867f7c 100644
+--- a/kernel/fs/kifs/contents.h
++++ b/kernel/fs/kifs/contents.h
+@@ -83,6 +83,7 @@ KIFS_DESKTOP(busmgr,busmgr)
+ KIFS_BIN(scriptd,scriptd)
+ KIFS_BIN(confd,confd)
+ KIFS_BIN(confctl,confctl)
++KIFS_BIN(vhdmap,vhdmap)
+ KIFS_APP(sshd,nettools)
+ KIFS_BIN(logd,logd)
+ KIFS_BIN(pkgd,pkgd)
+diff --git a/user/Makefile b/user/Makefile
+index 49fbae44b..4b369580e 100644
+--- a/user/Makefile
++++ b/user/Makefile
+@@ -83,6 +83,7 @@ include $(TOPDIR)/user/role-probe/Makefile
+ endif
+ include $(TOPDIR)/user/bcdedit/Makefile
+ include $(TOPDIR)/user/regedit/Makefile
++include $(TOPDIR)/user/vhdmap/Makefile
+ include $(TOPDIR)/user/registry-editor/Makefile
+ include $(TOPDIR)/user/boot-config/Makefile
+ include $(TOPDIR)/user/desktopd/Makefile
+diff --git a/user/vhdmap/Makefile b/user/vhdmap/Makefile
+new file mode 100644
+index 000000000..f44d1f1ff
+--- /dev/null
++++ b/user/vhdmap/Makefile
+@@ -0,0 +1,9 @@
++# vhdmap: map a VHDX on an f2fs volume to a device mapper disk (kexec-win).
++# The f2fs/VHDX reader is ~/winf2fs core/ + boot/bootdisk.c, compiled in unchanged.
++WINF2FS ?= $(HOME)/winf2fs
++target-flags-user-vhdmap += -I$(WINF2FS)/core -I$(WINF2FS)/boot -Wno-unused-parameter -Wno-sign-compare
++target-user-vhdmap += $(O)/user/vhdmap/main.c.o
++target-user-vhdmap += $(O)/user/vhdmap/f2fs-core.c.o
++target-user-vhdmap += $(O)/user/vhdmap/bootdisk.c.o
++
++$(O)/user/vhdmap.elf: $(target-user-vhdmap)
+diff --git a/user/vhdmap/bootdisk.c b/user/vhdmap/bootdisk.c
+new file mode 100644
+index 000000000..2c6afc27d
+--- /dev/null
++++ b/user/vhdmap/bootdisk.c
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* ~/winf2fs boot/bootdisk.c, unchanged. */
++#include<bootdisk.c>
+diff --git a/user/vhdmap/f2fs-core.c b/user/vhdmap/f2fs-core.c
+new file mode 100644
+index 000000000..b97b13fd2
+--- /dev/null
++++ b/user/vhdmap/f2fs-core.c
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* ~/winf2fs core/f2fs_core.c, unchanged. */
++#include<f2fs_core.c>
+diff --git a/user/vhdmap/main.c b/user/vhdmap/main.c
+new file mode 100644
+index 000000000..b6b3e234d
+--- /dev/null
++++ b/user/vhdmap/main.c
+@@ -0,0 +1,182 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * vhdmap: expose a VHDX that lives in a file on an f2fs volume as a block
++ * device, without going through any file system driver.
++ *
++ * The file's extents and the VHDX BAT (read with ~/winf2fs bootdisk.c) give,
++ * for every run of the virtual disk, either a contiguous range of the volume
++ * or a hole. Those runs become a linear/zero table for /dev/mapper-control,
++ * whose device is scanned for partitions, so the virtual disk's ESP and NTFS
++ * volumes appear as ordinary block devices (and to the EFI block provider).
++ */
++
++#include<errno.h>
++#include<fcntl.h>
++#include<getopt.h>
++#include<stdint.h>
++#include<stdio.h>
++#include<stdlib.h>
++#include<string.h>
++#include<unistd.h>
++#include<sys/ioctl.h>
++#include<linux/aux-dm.h>
++#include"bootdisk.h"
++
++typedef struct volume{int fd;uint64_t bytes;}volume;
++
++static int volume_read(void*ctx,f2fs_u64 offset,void*buf,f2fs_u32 len){
++	volume*v=ctx;
++	if(offset>v->bytes||len>v->bytes-offset)return F2FS_EIO;
++	return pread(v->fd,buf,len,(off_t)offset)==(ssize_t)len?F2FS_OK:F2FS_EIO;
++}
++
++static void*volume_alloc(void*ctx,f2fs_u32 size){(void)ctx;return malloc(size);}
++static void volume_free(void*ctx,void*ptr){(void)ctx;free(ptr);}
++
++typedef struct table{aux_dm_target*entries;size_t count,capacity;}table;
++
++static int table_add(table*t,uint32_t type,uint64_t start,uint64_t length,uint64_t offset){
++	if(t->count){
++		aux_dm_target*last=&t->entries[t->count-1];
++		if(last->type==type&&last->start+last->length==start&&
++		   (type==AUX_DM_TARGET_ZERO||last->offset+last->length==offset)){
++			last->length+=length;
++			return 0;
++		}
++	}
++	if(t->count==t->capacity){
++		size_t capacity=t->capacity?t->capacity*2:256;
++		aux_dm_target*entries=realloc(t->entries,capacity*sizeof(*entries));
++		if(!entries)return ENOMEM;
++		t->entries=entries,t->capacity=capacity;
++	}
++	t->entries[t->count++]=(aux_dm_target){.start=start,.length=length,.offset=offset,.type=type};
++	return 0;
++}
++
++static int build(struct bootdisk*bd,table*t){
++	for(uint64_t at=0;at<bd->disk_size;){
++		uint64_t dev,run;
++		int err=bootdisk_map(bd,at,bd->disk_size-at,&dev,&run);
++		if(err){
++			fprintf(stderr,"vhdmap: map at %llu: %s\n",(unsigned long long)at,bootdisk_strerror(err));
++			return EIO;
++		}
++		if(run%512||(dev!=BOOTDISK_HOLE&&dev%512)){
++			fprintf(stderr,"vhdmap: run at %llu not sector aligned\n",(unsigned long long)at);
++			return EINVAL;
++		}
++		int r=dev==BOOTDISK_HOLE?
++			table_add(t,AUX_DM_TARGET_ZERO,at/512,run/512,0):
++			table_add(t,AUX_DM_TARGET_LINEAR,at/512,run/512,dev/512);
++		if(r)return r;
++		at+=run;
++	}
++	return 0;
++}
++
++/* Compare the mapped device with bootdisk_read() (the reference reader) at spread offsets. */
++static int verify(struct bootdisk*bd,const char*path,unsigned samples){
++	int fd=open(path,O_RDONLY);
++	if(fd<0){perror(path);return 1;}
++	const uint32_t len=64*1024;
++	uint8_t*a=malloc(len),*b=malloc(len);
++	int bad=0;
++	for(unsigned i=0;a&&b&&i<samples;i++){
++		uint64_t at=(bd->disk_size/samples)*i;
++		at-=at%len;
++		if(at+len>bd->disk_size)break;
++		int err=bootdisk_read(bd,at,a,len);
++		ssize_t got=pread(fd,b,len,(off_t)at);
++		if(err||got!=(ssize_t)len||memcmp(a,b,len)){
++			printf("verify: mismatch at %llu (read %d, got %zd)\n",(unsigned long long)at,err,got);
++			bad++;
++		}
++	}
++	printf("verify: %u samples of %u KiB, %d mismatches\n",samples,len/1024,bad);
++	free(a),free(b),close(fd);
++	return bad?1:0;
++}
++
++static void usage(void){
++	puts("Usage: vhdmap [OPTION]... VOLUME FILE");
++	puts("Map FILE (a VHDX on the f2fs block device VOLUME) to a dm device scanned for partitions.");
++	puts("\n  -n, --dry-run        print the table, create nothing");
++	puts("  -l, --label LABEL    dm partition label (default: vhdx)");
++	puts("  -w, --writable       allow writes (default: read-only)");
++	puts("  -v, --verify N       after creating, compare N spread reads with the reference reader");
++	puts("  -h, --help           display this help and exit");
++}
++
++int main(int argc,char**argv){
++	static const struct option options[]={
++		{"dry-run",no_argument,NULL,'n'},{"label",required_argument,NULL,'l'},
++		{"writable",no_argument,NULL,'w'},{"verify",required_argument,NULL,'v'},
++		{"help",no_argument,NULL,'h'},{NULL,0,NULL,0},
++	};
++	bool dry=false,writable=false;
++	const char*label="vhdx";
++	unsigned samples=0;
++	int c;
++	while((c=getopt_long(argc,argv,"nl:wv:h",options,NULL))!=-1)switch(c){
++		case 'n':dry=true;break;
++		case 'l':label=optarg;break;
++		case 'w':writable=true;break;
++		case 'v':samples=(unsigned)strtoul(optarg,NULL,0);break;
++		case 'h':usage();return 0;
++		default:usage();return 2;
++	}
++	if(argc-optind!=2){usage();return 2;}
++	const char*device=argv[optind],*file=argv[optind+1];
++	const char*base=strrchr(device,'/');
++	base=base?base+1:device;
++	volume v={.fd=open(device,O_RDONLY)};
++	if(v.fd<0){perror(device);return 1;}
++	off_t end=lseek(v.fd,0,SEEK_END);
++	if(end<=0){perror("lseek");return 1;}
++	v.bytes=(uint64_t)end;
++	struct f2fs_ops ops={.ctx=&v,.read=volume_read,.alloc=volume_alloc,.free=volume_free};
++	struct bootdisk bd;
++	int err=bootdisk_open(&bd,&ops,v.bytes,file);
++	if(err){
++		fprintf(stderr,"vhdmap: %s: %s (%d)\n",file,bootdisk_strerror(err),err);
++		return 1;
++	}
++	printf("%s: virtual disk %llu MiB, block %u KiB, sector %u, %u file extents\n",file,
++		(unsigned long long)(bd.disk_size>>20),bd.block_size/1024,bd.sector_size,bd.ext_count);
++	table t={0};
++	if((err=build(&bd,&t))){bootdisk_close(&bd);return 1;}
++	size_t linear=0;
++	for(size_t i=0;i<t.count;i++)if(t.entries[i].type==AUX_DM_TARGET_LINEAR)linear++;
++	printf("table: %zu targets (%zu linear, %zu zero)\n",t.count,linear,t.count-linear);
++	if(dry){
++		for(size_t i=0;i<t.count;i++)printf("%llu %llu %s %s %llu\n",
++			(unsigned long long)t.entries[i].start,(unsigned long long)t.entries[i].length,
++			t.entries[i].type==AUX_DM_TARGET_LINEAR?"linear":"zero",base,
++			(unsigned long long)t.entries[i].offset);
++		bootdisk_close(&bd);
++		return 0;
++	}
++	if(t.count>AUX_DM_TARGETS_MAX){fprintf(stderr,"vhdmap: too many targets\n");return 1;}
++	aux_dm_request request={
++		.version=AUX_DM_CONTROL_VERSION,
++		.flags=AUX_DM_PARTITIONS|(writable?0:AUX_DM_READ_ONLY),
++		.targets=(uint64_t)(uintptr_t)t.entries,.count=(uint32_t)t.count,
++	};
++	snprintf(request.device,sizeof(request.device),"%s",base);
++	snprintf(request.label,sizeof(request.label),"%s",label);
++	int control=open("/dev/mapper-control",O_RDWR);
++	if(control<0){perror("/dev/mapper-control");return 1;}
++	if(ioctl(control,AUX_DM_CREATE,&request)<0){perror("AUX_DM_CREATE");return 1;}
++	close(control);
++	printf("created /dev/%s\n",request.name);
++	int rc=0;
++	if(samples){
++		char path[64];
++		snprintf(path,sizeof(path),"/dev/%s",request.name);
++		rc=verify(&bd,path,samples);
++	}
++	bootdisk_close(&bd);
++	free(t.entries);
++	return rc;
++}
+-- 
+2.53.0
+

@@ -1,0 +1,172 @@
+From 1ef133501b6d98d81471d87fc626afcd12995f36 Mon Sep 17 00:00:00 2001
+From: lateautumn233 <lateautumn233@foxmail.com>
+Date: Sun, 6 Dec 2026 06:40:30 +1100
+Subject: [PATCH 12/12] uefi/display: efi_gop_scanout= draws GOP into a fixed
+ host scanout
+
+With a simple-framebuffer the host keeps displaying (crosvm --simplefb),
+publish that physical memory as FrameBufferBase instead of an owned buffer,
+so the loader's and the handed-off OS's writes stay on screen.
+mm_pinned_adopt_phys() wraps a range the region does not own.
+---
+ include/kernel/mm/pinned.h                    |  3 +++
+ kernel/mm/vma/pinned.c                        | 24 ++++++++++++++++++-
+ kernel/uefi/providers/display/devices.c       | 15 +++++++++++-
+ .../uefi/providers/display/display-private.h  |  1 +
+ kernel/uefi/providers/display/modes.c         | 12 ++++++++++
+ 5 files changed, 53 insertions(+), 2 deletions(-)
+
+diff --git a/include/kernel/mm/pinned.h b/include/kernel/mm/pinned.h
+index dd1bf4656..ea0dfc513 100644
+--- a/include/kernel/mm/pinned.h
++++ b/include/kernel/mm/pinned.h
+@@ -15,6 +15,9 @@ struct mm_struct;
+ extern mm_pinned_region*mm_pinned_alloc(unsigned order);
+ /* An order-0 page set with a virtually contiguous kernel alias. */
+ extern mm_pinned_region*mm_pinned_alloc_scattered(size_t pages);
++/* Wrap a fixed physical range this region does not own (a firmware scanout):
++ * nothing is allocated or freed, only a kernel alias is held. */
++extern mm_pinned_region*mm_pinned_adopt_phys(uintn_t phys,size_t size);
+ extern mm_pinned_region*mm_pinned_ref(mm_pinned_region*region);
+ extern void mm_pinned_unref(mm_pinned_region*region);
+ /* The first physical page; zero for scattered backing. */
+diff --git a/kernel/mm/vma/pinned.c b/kernel/mm/vma/pinned.c
+index df435e105..03193bac5 100644
+--- a/kernel/mm/vma/pinned.c
++++ b/kernel/mm/vma/pinned.c
+@@ -11,6 +11,10 @@ struct mm_pinned_region{
+ 	unsigned order;
+ 	unsigned refs;
+ 	mm_page_range*range;
++	/* Memory this region does not own: a fixed scanout or other firmware
++	 * range outside managed RAM, aliased through vmap_phys. */
++	uintn_t foreign;
++	size_t foreign_size;
+ };
+ 
+ static void free_scattered(mm_pinned_region*region){
+@@ -80,6 +84,20 @@ mm_pinned_region*mm_pinned_alloc_scattered(size_t pages){
+ 	EPRET(ENOMEM);
+ }
+ 
++mm_pinned_region*mm_pinned_adopt_phys(uintn_t phys,size_t size){
++	mm_pinned_region*region;
++	if(!size||phys%PAGE_SIZE||size%PAGE_SIZE)EPRET(EINVAL);
++	if(!(region=zalloc(sizeof(*region))))EPRET(ENOMEM);
++	if(!(region->vmap=vmap_phys(phys,size,MEM_RESERVED,(memory_map_flags){.num=MEM_FLAG_RW}))){
++		free(region);
++		EPRET(ENOMEM);
++	}
++	region->foreign=phys;
++	region->foreign_size=size;
++	region->refs=1;
++	return region;
++}
++
+ mm_pinned_region*mm_pinned_ref(mm_pinned_region*region){
+ 	if(region)__atomic_add_fetch(&region->refs,1,__ATOMIC_RELAXED);
+ 	return region;
+@@ -87,7 +105,8 @@ mm_pinned_region*mm_pinned_ref(mm_pinned_region*region){
+ 
+ void mm_pinned_unref(mm_pinned_region*region){
+ 	if(!region||__atomic_sub_fetch(&region->refs,1,__ATOMIC_ACQ_REL))return;
+-	if(region->range)mm_page_range_unref(region->range);
++	if(region->foreign)vfree(region->vmap);
++	else if(region->range)mm_page_range_unref(region->range);
+ 	else if(region->scattered)free_scattered(region);
+ 	else free_pages(region->pages,region->order);
+ 	free(region);
+@@ -95,6 +114,7 @@ void mm_pinned_unref(mm_pinned_region*region){
+ 
+ uintn_t mm_pinned_phys(const mm_pinned_region*region){
+ 	if(!region)return 0;
++	if(region->foreign)return region->foreign;
+ 	if(region->scattered)return 0;
+ 	return region->range?mm_page_range_phys(region->range):page_to_phys(region->pages);
+ }
+@@ -107,12 +127,14 @@ uintn_t mm_pinned_phys_at(const mm_pinned_region*region,size_t offset){
+ 
+ void*mm_pinned_data(const mm_pinned_region*region){
+ 	if(!region)return NULL;
++	if(region->foreign)return region->vmap;
+ 	if(region->scattered)return region->vmap;
+ 	return (void*)mm_phys_to_virt(mm_pinned_phys(region));
+ }
+ 
+ size_t mm_pinned_size(const mm_pinned_region*region){
+ 	if(!region)return 0;
++	if(region->foreign)return region->foreign_size;
+ 	if(region->range)return mm_page_range_pages(region->range)*PAGE_SIZE;
+ 	if(region->scattered)return region->npages*PAGE_SIZE;
+ 	return (size_t)PAGE_SIZE<<region->order;
+diff --git a/kernel/uefi/providers/display/devices.c b/kernel/uefi/providers/display/devices.c
+index c91d7bb71..558e71914 100644
+--- a/kernel/uefi/providers/display/devices.c
++++ b/kernel/uefi/providers/display/devices.c
+@@ -13,6 +13,19 @@ REGISTER_CMDLINE(efi_framebuffer_mirror){
+ 	.val_len=sizeof(framebuffer_mirror),
+ };
+ 
++/* Draw into this physical scanout (a simple-framebuffer the host keeps
++ * displaying) instead of an owned buffer, so a loader's and the handed-off
++ * OS's writes to FrameBufferBase stay visible. */
++uint64_t efi_gop_scanout_base;
++REGISTER_CMDLINE(efi_gop_scanout){
++	.key="efi_gop_scanout=",
++	.type=cmd_cb_unsigned,
++	.target.ptr=&efi_gop_scanout_base,
++	.val_len=sizeof(efi_gop_scanout_base),
++	.min.uint64=0,
++	.max.uint64=UINT64_MAX,
++};
++
+ static const efi_guid display_path_guid={0x529C5362,0x64C0,0x4C85,{0xB1,0x1A,0xF4,0xAE,0xD9,0x84,0x13,0x6C}};
+ 
+ void efi_display_mirror(efi_display_device*device){
+@@ -42,7 +55,7 @@ int efi_display_publish(efi_display_state*state,const display_record*record,efi_
+ 		return ENODEV;
+ 	}
+ 	device->native_framebuffer=display_endpoint_handoff_supported(device->endpoint);
+-	device->linear_framebuffer=device->native_framebuffer||framebuffer_mirror;
++	device->linear_framebuffer=device->native_framebuffer||framebuffer_mirror||efi_gop_scanout_base;
+ 	efi_status status=efi_domain_allocate_owned(state->domain,efi_bs_data,1,VM_READ|VM_WRITE,&device->backing);
+ 	if(status!=EFI_SUCCESS){
+ 		display_endpoint_put(device->endpoint);
+diff --git a/kernel/uefi/providers/display/display-private.h b/kernel/uefi/providers/display/display-private.h
+index 570608959..efb83ea02 100644
+--- a/kernel/uefi/providers/display/display-private.h
++++ b/kernel/uefi/providers/display/display-private.h
+@@ -104,6 +104,7 @@ typedef struct efi_display_state{
+ 
+ extern int efi_display_publish(efi_display_state*state,const display_record*record,efi_display_device**out);
+ extern efi_status efi_display_initialize(efi_display_state*state,efi_display_device*device);
++extern uint64_t efi_gop_scanout_base;
+ extern void efi_display_mirror(efi_display_device*device);
+ extern int efi_display_quiesce_device(efi_display_device*device);
+ extern void efi_display_destroy_device(efi_display_state*state,efi_display_device*device);
+diff --git a/kernel/uefi/providers/display/modes.c b/kernel/uefi/providers/display/modes.c
+index fecc6bbe5..e4931d64b 100644
+--- a/kernel/uefi/providers/display/modes.c
++++ b/kernel/uefi/providers/display/modes.c
+@@ -49,6 +49,18 @@ static efi_status prepare_mode(efi_display_state*state,efi_display_device*device
+ 		if(display_endpoint_mode_get(device->endpoint,i,&item)||!mode_info(&item,&ignored,&bytes))return EFI_UNSUPPORTED;
+ 		maximum=MAX(maximum,bytes);
+ 	}
++	if(!device->region&&efi_gop_scanout_base){
++		/* The host scans this memory out: draw straight into it. */
++		mm_pinned_region*memory=mm_pinned_adopt_phys(efi_gop_scanout_base,round_up(maximum,PAGE_SIZE));
++		if(!memory)return EFI_OUT_OF_RESOURCES;
++		efi_status status=efi_domain_adopt_region(
++			state->domain,memory,efi_reserved_memory_type,VM_READ|VM_WRITE,&device->region
++		);
++		mm_pinned_unref(memory);
++		if(status!=EFI_SUCCESS)return status;
++		log_info("EFI display: drawing into the host scanout at %#llx (%zu bytes)",
++			(unsigned long long)efi_gop_scanout_base,(size_t)round_up(maximum,PAGE_SIZE));
++	}
+ 	if(!device->region){
+ 		/* A published buffer outlives Boot Services and is mapped by the OS as
+ 		 * a device buffer. LoaderData would let its page allocator reuse it. */
+-- 
+2.53.0
+

@@ -1,0 +1,94 @@
+From 03de67173f03f485fa017ea7590dd8a62beca982 Mon Sep 17 00:00:00 2001
+From: lateautumn233 <lateautumn233@foxmail.com>
+Date: Sun, 6 Dec 2026 06:40:30 +1100
+Subject: [PATCH 4/7] acpi/arm: publish DBG2 for the console UART
+
+Windows requires a debug port table; without DBG2 the kernel finds no KD
+transport. Describe the SPCR console, as virtual machine firmware does.
+---
+ kernel/firmware/acpi/arm/fixed.c | 64 +++++++++++++++++++++++++++++++-
+ 1 file changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/firmware/acpi/arm/fixed.c b/kernel/firmware/acpi/arm/fixed.c
+index 0db4fba65..f2ff859c9 100644
+--- a/kernel/firmware/acpi/arm/fixed.c
++++ b/kernel/firmware/acpi/arm/fixed.c
+@@ -75,6 +75,67 @@ static int spcr(acpi_arm_generation*generation){
+ 	);
+ }
+ 
++/* Microsoft requires a debug port on every system: without DBG2 the Windows
++ * kernel finds no KD transport. The port is the console UART, as the firmware
++ * of a virtual machine normally publishes it. */
++typedef struct __attribute__((packed)) acpi_dbg2_device{
++	uint8_t revision;
++	uint16_t length;
++	uint8_t registers;
++	uint16_t name_length;
++	uint16_t name_offset;
++	uint16_t oem_length;
++	uint16_t oem_offset;
++	uint16_t type;
++	uint16_t subtype;
++	uint16_t reserved;
++	uint16_t base_offset;
++	uint16_t size_offset;
++	acpi_gas base;
++	uint32_t size;
++}acpi_dbg2_device;
++
++_Static_assert(sizeof(acpi_dbg2_device)==38,"DBG2 serial device");
++
++#define ACPI_DBG2_PORT_SERIAL 0x8000
++#define ACPI_DBG2_SUBTYPE_PL011 0x0003
++#define ACPI_DBG2_SUBTYPE_SBSA 0x000E
++
++static int dbg2(acpi_arm_generation*generation){
++	if(!generation->console)return 0;
++	const acpi_object_description*uart=generation->console;
++	char path[64]="\\_SB.";
++	if(strlcat(path,uart->name,sizeof(path))>=sizeof(path))return EOVERFLOW;
++	size_t name_size=strlen(path)+1;
++	size_t device_size=sizeof(acpi_dbg2_device)+name_size;
++	size_t payload=sizeof(uint32_t)*2+device_size;
++	uint8_t*bytes=zalloc(payload);
++	if(!bytes)return ENOMEM;
++	/* Offsets in the table are counted from the start of their own structure. */
++	uint32_t offset=(uint32_t)(sizeof(acpi_header)+sizeof(uint32_t)*2),count=1;
++	memcpy(bytes,&offset,sizeof(offset));
++	memcpy(bytes+sizeof(uint32_t),&count,sizeof(count));
++	acpi_dbg2_device*device=(acpi_dbg2_device*)(bytes+sizeof(uint32_t)*2);
++	device->length=(uint16_t)device_size;
++	device->registers=1;
++	device->name_length=(uint16_t)name_size;
++	device->name_offset=(uint16_t)sizeof(*device);
++	device->type=ACPI_DBG2_PORT_SERIAL;
++	device->subtype=uart->uart.type==ACPI_SERIAL_PL011?ACPI_DBG2_SUBTYPE_PL011:ACPI_DBG2_SUBTYPE_SBSA;
++	device->base_offset=offsetof(acpi_dbg2_device,base);
++	device->size_offset=offsetof(acpi_dbg2_device,size);
++	device->base=(acpi_gas){
++		.space=0,.width=uart->uart.width,
++		.access=uart->uart.width==ACPI_SERIAL_32BIT?3:1,.address=uart->uart.base,
++	};
++	device->size=uart->uart.size?(uint32_t)uart->uart.size:0x1000;
++	memcpy(bytes+sizeof(uint32_t)*2+sizeof(*device),path,name_size);
++	acpi_table_token token;
++	int error=acpi_set_add_table(generation->tables,"DBG2",0,bytes,payload,&token);
++	free(bytes);
++	return error;
++}
++
+ static uint32_t frame_flags(uint32_t flags){
+ 	/* GT frame interrupt flags share the per-processor timer encoding. */
+ 	return flags&(ACPI_TIMER_INTERRUPT_EDGE|ACPI_TIMER_INTERRUPT_LOW);
+@@ -157,5 +218,6 @@ int acpi_arm_add_fixed(acpi_arm_generation*generation,acpi_table_token dsdt){
+ 		if((error=acpi_set_link(generation->tables,token,ACPI_TABLE_LINK_FACS,facs_token)))return error;
+ 	}
+ 	if((error=gtdt(generation)))return error;
+-	return spcr(generation);
++	if((error=spcr(generation)))return error;
++	return dbg2(generation);
+ }
+-- 
+2.53.0
+

@@ -1,0 +1,34 @@
+From 6f7890d9f9e9dcd8dbe579ff7be5034ad05ee20d Mon Sep 17 00:00:00 2001
+From: lateautumn233 <lateautumn233@foxmail.com>
+Date: Sun, 6 Dec 2026 06:40:30 +1100
+Subject: [PATCH 3/7] uefi: MMIO descriptors carry EFI_MEMORY_RUNTIME
+
+Windows maps only the MMIO the memory map says the firmware still needs.
+Without the attribute the console UART (EMS) and the interrupt controller
+are unmapped as soon as winload switches to its own page tables.
+---
+ kernel/uefi/domain/physical-map.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/uefi/domain/physical-map.c b/kernel/uefi/domain/physical-map.c
+index 1d254c1be..6e642b879 100644
+--- a/kernel/uefi/domain/physical-map.c
++++ b/kernel/uefi/domain/physical-map.c
+@@ -160,7 +160,13 @@ static void scan_range(map_builder*builder,const memory_map*range,efi_map_captur
+ 			efi_memory_descriptor descriptor={0};
+ 			descriptor.physical_start.uintn=address;
+ 			descriptor.type=range->type==MEM_MMIO?efi_mmio:efi_reserved_memory_type;
+-			descriptor.attribute=range->type==MEM_MMIO?EFI_MEMORY_UC|EFI_MEMORY_XP:EFI_MEMORY_WB;
++			/* An OS only maps MMIO it was told the firmware still needs:
++			 * without EFI_MEMORY_RUNTIME the console and the interrupt
++			 * controller are gone the moment the loader switches to its
++			 * own page tables. */
++			descriptor.attribute=range->type==MEM_MMIO
++				?EFI_MEMORY_UC|EFI_MEMORY_XP|EFI_MEMORY_RUNTIME
++				:EFI_MEMORY_WB;
+ 			uint64_t next=end;
+ 			if(range->type==MEM_FIRMWARE)next=firmware_description(address,end,&descriptor);
+ 			if(next<=address||next%PAGE_SIZE){
+-- 
+2.53.0
+

@@ -1,0 +1,26 @@
+From 77c206f561f18276ebfa88b1f924fad4c92caa2a Mon Sep 17 00:00:00 2001
+From: lateautumn233 <lateautumn233@foxmail.com>
+Date: Sun, 6 Dec 2026 06:40:30 +1100
+Subject: [PATCH 7/7] soc/cpu: build qcom-smp only with CONFIG_QCOM_SOC
+
+A configuration without Qualcomm SoC support does not link it.
+---
+ kernel/drivers/soc/cpu/Makefile | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel/drivers/soc/cpu/Makefile b/kernel/drivers/soc/cpu/Makefile
+index 1b925cc98..b6f176dd4 100644
+--- a/kernel/drivers/soc/cpu/Makefile
++++ b/kernel/drivers/soc/cpu/Makefile
+@@ -15,7 +15,7 @@ target-kernel-drivers-soc-cpu += $(addprefix $(O)/kernel/drivers/soc/cpu/,$(obj-
+ ifneq ($(filter arm arm64,$(ARCH)),)
+ target-kernel-drivers-soc-cpu += $(O)/kernel/drivers/soc/cpu/psci-cpu.c.o
+ target-kernel-drivers-soc-cpu += $(O)/kernel/drivers/soc/cpu/spin-table.c.o
+-target-kernel-drivers-soc-cpu += $(O)/kernel/drivers/soc/cpu/qcom-smp.c.o
++target-kernel-drivers-soc-cpu += $(if $(CONFIG_QCOM_SOC),$(O)/kernel/drivers/soc/cpu/qcom-smp.c.o)
+ endif
+ $(O)/kernel/drivers/soc/cpu/builtin.a: $(target-kernel-drivers-soc-cpu)
+ target-kernel-drivers-soc += $(O)/kernel/drivers/soc/cpu/builtin.a
+-- 
+2.53.0
+

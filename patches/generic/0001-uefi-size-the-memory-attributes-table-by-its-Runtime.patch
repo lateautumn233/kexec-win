@@ -1,0 +1,190 @@
+From 35d85537f1496f99e35e7fd44743e07d4990b6a0 Mon Sep 17 00:00:00 2001
+From: lateautumn233 <lateautumn233@foxmail.com>
+Date: Sun, 6 Dec 2026 06:40:30 +1100
+Subject: [PATCH 1/7] uefi: size the memory attributes table by its Runtime
+ entries
+
+The table lists only Runtime code and data, but its capacity followed the
+whole memory map. Once a loader's images fragmented the map past what the
+table's pages held, the refresh at ExitBootServices freed the table and
+allocated a larger one: the Runtime regions changed after the loader had
+built its virtual map from them. winload counts such entries as missed
+mappings and passes its earlier map to SetVirtualAddressMap, which the
+retained firmware refuses (EFI_NOT_FOUND); the HAL then stops with
+HAL_INITIALIZATION_FAILED (0x5C, 0x5000).
+
+Snapshot into a temporary buffer and size the table by the Runtime
+descriptors, with spare room, so it stays put while the map fragments.
+---
+ kernel/uefi/execution/configuration.c | 115 +++++++++++++++++++-------
+ 1 file changed, 85 insertions(+), 30 deletions(-)
+
+diff --git a/kernel/uefi/execution/configuration.c b/kernel/uefi/execution/configuration.c
+index 41cd167a8..7342e0eb7 100644
+--- a/kernel/uefi/execution/configuration.c
++++ b/kernel/uefi/execution/configuration.c
+@@ -1,11 +1,15 @@
+ /* SPDX-License-Identifier: LGPL-3.0-or-later */
+ 
++#define TAG "efi-config"
+ #include"execution-private.h"
++#include<kernel/core/cmdline.h>
++#include<kernel/core/log.h>
+ #include"service-time.h"
+ #include<efi/guids/runtime_properties.h>
+ #include<efi/guids/memory_attributes.h>
+ #include<efi/guids/debug_image_info.h>
+ #include<libfdt.h>
++#include<stdlib.h>
+ 
+ static int remove_host_initrd(void*tree){
+ 	int chosen=fdt_path_offset(tree,"/chosen");
+@@ -52,50 +56,74 @@ static int publish_runtime_properties(efi_domain*domain,uintn_t*copies,size_t*pa
+ 	return 0;
+ }
+ 
++/* The table lists only Runtime code and data, so its size follows those
++ * descriptors, not the whole map. Sizing it by the whole map moved it: once a
++ * loader's images fragmented the map past what the table's pages held, the
++ * refresh at ExitBootServices freed the table and allocated a larger one,
++ * changing the Runtime regions after the loader had built its virtual map from
++ * them (winload counts such entries as missed mappings and passes its earlier
++ * map to SetVirtualAddressMap, which the retained firmware then refuses). */
++#define MEMORY_ATTRIBUTES_SPARE 32
++
+ static efi_status memory_attributes_locked(efi_domain*domain){
+-	size_t capacity=0,actual;
+-	uint64_t generation;
+-	efi_memory_attributes_table*table;
+-	efi_memory_descriptor*descriptors;
++	efi_status status=EFI_OUT_OF_RESOURCES;
++	efi_memory_descriptor*descriptors=NULL;
++	size_t allocated_count=0;
+ 	for(unsigned attempt=0;attempt<4;attempt++){
+-		size_t count=0;
+-		efi_status status=efi_domain_memory_snapshot_locked(domain,NULL,&count,&generation);
+-		if(status!=EFI_SUCCESS&&status!=EFI_BUFFER_TOO_SMALL)return status;
+-		if(count>(SIZE_MAX-sizeof(*table)-PAGE_SIZE)/sizeof(*descriptors)-4)return EFI_OUT_OF_RESOURCES;
+-		capacity=domain->memory_attributes_pages?
+-			(domain->memory_attributes_pages*PAGE_SIZE-sizeof(*table))/sizeof(*descriptors):0;
+-		if(capacity<count){
+-			size_t bytes=sizeof(*table)+(count+4)*sizeof(*descriptors);
+-			size_t allocated=round_up(bytes,PAGE_SIZE)/PAGE_SIZE;
++		uint64_t generation;
++		size_t count=allocated_count;
++		status=efi_domain_memory_snapshot_locked(domain,descriptors,&count,&generation);
++		if(status==EFI_BUFFER_TOO_SMALL){
++			if(count>SIZE_MAX/sizeof(*descriptors)-16){
++				status=EFI_OUT_OF_RESOURCES;
++				break;
++			}
++			free(descriptors);
++			allocated_count=count+16;
++			if(!(descriptors=malloc(allocated_count*sizeof(*descriptors)))){
++				allocated_count=0;
++				status=EFI_OUT_OF_RESOURCES;
++				break;
++			}
++			continue;
++		}
++		if(status!=EFI_SUCCESS)break;
++		if(domain->memory_attributes_table&&generation==domain->memory_attributes_generation)break;
++		size_t runtime=0;
++		for(size_t index=0;index<count;index++)
++			if(descriptors[index].type==efi_rs_code||descriptors[index].type==efi_rs_data)runtime++;
++		size_t capacity=domain->memory_attributes_pages?
++			(domain->memory_attributes_pages*PAGE_SIZE-sizeof(efi_memory_attributes_table))/sizeof(*descriptors):0;
++		if(capacity<runtime){
++			size_t bytes=sizeof(efi_memory_attributes_table)+(runtime+MEMORY_ATTRIBUTES_SPARE)*sizeof(*descriptors);
++			size_t pages=round_up(bytes,PAGE_SIZE)/PAGE_SIZE;
+ 			uintn_t address=0;
+-			status=efi_allocate_locked(domain,allocate_any_pages,efi_rs_data,allocated,
++			status=efi_allocate_locked(domain,allocate_any_pages,efi_rs_data,pages,
+ 				EFI_ALLOCATION_OWNED,VM_READ|VM_WRITE,&address);
+-			if(status!=EFI_SUCCESS)return status;
++			if(status!=EFI_SUCCESS)break;
+ 			if(domain->memory_attributes_table)(void)efi_release_owned_locked(
+ 				domain,domain->memory_attributes_table,domain->memory_attributes_pages);
+ 			domain->memory_attributes_table=address;
+-			domain->memory_attributes_pages=allocated;
+-			continue;
++			domain->memory_attributes_pages=pages;
++			status=EFI_OUT_OF_RESOURCES;
++			continue; /* the allocation changed the map */
+ 		}
+-		if(generation==domain->memory_attributes_generation)return EFI_SUCCESS;
+-		table=(void*)mm_phys_to_virt(domain->memory_attributes_table);
+-		descriptors=(void*)(table+1);
+-		actual=capacity;
+-		status=efi_domain_memory_snapshot_locked(domain,descriptors,&actual,&generation);
+-		if(status!=EFI_SUCCESS)return status;
+-		if(generation!=domain->memory_generation)return EFI_NOT_READY;
++		efi_memory_attributes_table*table=(void*)mm_phys_to_virt(domain->memory_attributes_table);
++		efi_memory_descriptor*entries=(void*)(table+1);
+ 		*table=(efi_memory_attributes_table){.version=EFI_MEMORY_ATTRIBUTES_TABLE_VERSION,
+ 			.entry_count=0,.descriptor_size=sizeof(efi_memory_descriptor),.flags=0};
+-		for(size_t index=0;index<actual;index++){
++		for(size_t index=0;index<count;index++){
+ 			if(descriptors[index].type!=efi_rs_code&&descriptors[index].type!=efi_rs_data)continue;
+-			descriptors[index].attribute&=EFI_MEMORY_RO|EFI_MEMORY_XP|EFI_MEMORY_RUNTIME;
+-			descriptors[table->entry_count++]=descriptors[index];
++			entries[table->entry_count]=descriptors[index];
++			entries[table->entry_count++].attribute&=EFI_MEMORY_RO|EFI_MEMORY_XP|EFI_MEMORY_RUNTIME;
+ 		}
+-		memzero(descriptors+table->entry_count,(capacity-table->entry_count)*sizeof(*descriptors));
++		memzero(entries+table->entry_count,(capacity-table->entry_count)*sizeof(*entries));
+ 		domain->memory_attributes_generation=generation;
+-		return EFI_SUCCESS;
++		status=EFI_SUCCESS;
++		break;
+ 	}
+-	return EFI_OUT_OF_RESOURCES;
++	free(descriptors);
++	return status;
+ }
+ 
+ efi_status efi_configuration_refresh_memory_attributes(efi_domain*domain){
+@@ -148,6 +176,31 @@ static int publish_debug_image_info(efi_domain*domain,uintn_t*copies,size_t*page
+ 	return 0;
+ }
+ 
++static bool acpi_dump;
++
++/* Print the materialized tables (with their physical addresses) for offline checks. */
++REGISTER_CMDLINE(efi_acpi_dump){
++	.key="efi_acpi_dump",
++	.type=cmd_cb_bool,
++	.target.boolean=&acpi_dump,
++	.val_len=sizeof(acpi_dump),
++};
++
++static void dump_acpi_region(unsigned kind,const acpi_region*region){
++	static const char hex[]="0123456789abcdef";
++	const uint8_t*bytes=region->data;
++	for(size_t offset=0;offset<region->size;offset+=48){
++		char text[97];
++		size_t count=MIN((size_t)48,region->size-offset);
++		for(size_t i=0;i<count;i++){
++			text[i*2]=hex[bytes[offset+i]>>4];
++			text[i*2+1]=hex[bytes[offset+i]&15];
++		}
++		text[count*2]=0;
++		log_info("ACPIDUMP %u %#llx %s",kind,(unsigned long long)(region->physical+offset),text);
++	}
++}
++
+ static int populate_acpi(efi_domain*domain,uintn_t*copies,size_t*pages){
+ 	acpi_snapshot*source=acpi_snapshot_get(NULL);
+ 	if(!source)return 0;
+@@ -167,6 +220,8 @@ static int populate_acpi(efi_domain*domain,uintn_t*copies,size_t*pages){
+ 		regions[kind]=(acpi_region){.data=(void*)mm_phys_to_virt(copies[index]),.size=size,.physical=copies[index]};
+ 	}
+ 	error=acpi_snapshot_materialize(source,regions);
++	if(!error&&acpi_dump)for(unsigned kind=0;kind<ACPI_REGION_COUNT;kind++)
++		if(regions[kind].size)dump_acpi_region(kind,&regions[kind]);
+ done:
+ 	acpi_snapshot_unref(source);
+ 	return error;
+-- 
+2.53.0
+

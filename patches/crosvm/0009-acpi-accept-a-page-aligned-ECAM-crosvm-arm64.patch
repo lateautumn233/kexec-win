@@ -1,0 +1,28 @@
+From 42e499db3774ebd0781c5845fbb708a534b8e1ca Mon Sep 17 00:00:00 2001
+From: lateautumn233 <lateautumn233@foxmail.com>
+Date: Sun, 6 Dec 2026 06:40:30 +1100
+Subject: [PATCH 09/12] acpi: accept a page-aligned ECAM (crosvm arm64)
+
+crosvm's arm64 ECAM for its single bus sits at 0x10000; MCFG only needs
+page alignment.
+---
+ kernel/firmware/acpi/description-check.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/firmware/acpi/description-check.c b/kernel/firmware/acpi/description-check.c
+index 6355ef441..0143cfbe8 100644
+--- a/kernel/firmware/acpi/description-check.c
++++ b/kernel/firmware/acpi/description-check.c
+@@ -50,7 +50,8 @@ static int shape(const acpi_object_description*object){
+ 			return span(object->uart.base,object->uart.size)&&object->uart.gsi>=32?0:EINVAL;
+ 		case ACPI_OBJECT_PCI_ROOT:
+ 			if(object->pci_root.first_bus>object->pci_root.last_bus||!span(object->pci_root.ecam,object->pci_root.size))return EINVAL;
+-			if(object->pci_root.ecam%((uint64_t)1<<20))return EINVAL;
++			/* crosvm's arm64 ECAM for its single bus sits at 0x10000; MCFG only needs page alignment. */
++			if(object->pci_root.ecam%((uint64_t)1<<12))return EINVAL;
+ 			if(object->pci_root.ecam<((uint64_t)object->pci_root.first_bus<<20))return EINVAL;
+ 			uint64_t required=((uint64_t)object->pci_root.last_bus-object->pci_root.first_bus+1)<<20;
+ 			return required<=object->pci_root.size?0:EINVAL;
+-- 
+2.53.0
+

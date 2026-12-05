@@ -1,0 +1,59 @@
+From b7a9b2ac2c96ca441489ec6aba619aeaee5528dc Mon Sep 17 00:00:00 2001
+From: lateautumn233 <lateautumn233@foxmail.com>
+Date: Sun, 6 Dec 2026 06:40:30 +1100
+Subject: [PATCH 08/12] acpi: describe a PL011 with an edge-triggered interrupt
+ (crosvm)
+
+crosvm wires its PL011 as a rising-edge SPI; describe it as such instead
+of refusing the console.
+---
+ include/kernel/firmware/acpi-description.h | 2 ++
+ kernel/drivers/base/acpi/pl01x.c           | 3 ++-
+ kernel/firmware/acpi/arm/dsdt.c            | 4 +++-
+ 3 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/include/kernel/firmware/acpi-description.h b/include/kernel/firmware/acpi-description.h
+index 991fa81f3..944c6982a 100644
+--- a/include/kernel/firmware/acpi-description.h
++++ b/include/kernel/firmware/acpi-description.h
+@@ -119,6 +119,8 @@ typedef struct acpi_object_description{
+ 			uint32_t baud;
+ 			uint32_t clock;
+ 			bool console;
++			/* crosvm wires its PL011 as a rising-edge SPI. */
++			bool edge;
+ 		}uart;
+ 		/* described: a provider's AML holds the device; this root only feeds MCFG. */
+ 		struct{uint64_t ecam;uint64_t size;uint16_t segment;uint8_t first_bus;uint8_t last_bus;bool coherent;bool described;}pci_root;
+diff --git a/kernel/drivers/base/acpi/pl01x.c b/kernel/drivers/base/acpi/pl01x.c
+index c0dbf911d..09b6d5e0a 100644
+--- a/kernel/drivers/base/acpi/pl01x.c
++++ b/kernel/drivers/base/acpi/pl01x.c
+@@ -41,7 +41,8 @@ static int describe_pl01x(device*dev,const acpi_description_context*context,acpi
+ 	irq_type type;
+ 	int error=acpi_driver_gsi(&dev->of,0,&object.uart.gsi,&type);
+ 	if(error)return error;
+-	if(type!=IRQ_TYPE_LEVEL_HIGH&&type!=IRQ_TYPE_NONE)return ENOTSUP;
++	if(type==IRQ_TYPE_EDGE_RISING)object.uart.edge=true;
++	else if(type!=IRQ_TYPE_LEVEL_HIGH&&type!=IRQ_TYPE_NONE)return ENOTSUP;
+ 	serial_configuration configuration;
+ 	if(!pl01x_get_configuration(dev,&configuration)&&configuration.baud_rate<=UINT32_MAX)object.uart.baud=configuration.baud_rate;
+ 	(void)of_read_u32(&dev->of,"clock-frequency",&object.uart.clock);
+diff --git a/kernel/firmware/acpi/arm/dsdt.c b/kernel/firmware/acpi/arm/dsdt.c
+index d52b1771b..587d73517 100644
+--- a/kernel/firmware/acpi/arm/dsdt.c
++++ b/kernel/firmware/acpi/arm/dsdt.c
+@@ -36,7 +36,9 @@ static int uart_device(aml_node*scope,const acpi_object_description*object){
+ 	else error=acpi_resources_address(
+ 		resources,ACPI_RESOURCE_MEMORY,false,object->uart.base,object->uart.base+object->uart.size-1,0,object->uart.size,1
+ 	);
+-	if(!error)error=acpi_resources_interrupt(resources,object->uart.gsi,ACPI_RESOURCE_IRQ_LEVEL,ACPI_RESOURCE_IRQ_HIGH,false);
++	if(!error)error=acpi_resources_interrupt(
++		resources,object->uart.gsi,object->uart.edge?ACPI_RESOURCE_IRQ_EDGE:ACPI_RESOURCE_IRQ_LEVEL,ACPI_RESOURCE_IRQ_HIGH,false
++	);
+ 	if(!error)error=acpi_arm_aml_resources(dev,resources);
+ 	acpi_resources_destroy(resources);
+ 	return error;
+-- 
+2.53.0
+

@@ -1,0 +1,588 @@
+From 921cc6ee22edac2d12850c8621f378d58ee62e00 Mon Sep 17 00:00:00 2001
+From: lateautumn233 <lateautumn233@foxmail.com>
+Date: Sun, 6 Dec 2026 06:40:30 +1100
+Subject: [PATCH 13/14] debug: kexec/arm64 handoff diagnostics (not for
+ upstream)
+
+Reporting fallback vectors (kexec_vector_uart=, single-step budget
+kexec_entry_step=), entry code/link dumps (kexec_entry_dump=), breakpoint,
+UART and paint stubs (kexec_brk_*), non-destructive UART trace probes in a
+code cave (kexec_trace=CAVE,SITE,...), kexec_entry_fault.
+---
+ kernel/kexec/arm64/handoff-private.h |  15 ++
+ kernel/kexec/arm64/prepare.c         | 301 ++++++++++++++++++++++++++-
+ kernel/kexec/arm64/trampoline.S      | 175 ++++++++++++++++
+ 3 files changed, 487 insertions(+), 4 deletions(-)
+
+diff --git a/kernel/kexec/arm64/handoff-private.h b/kernel/kexec/arm64/handoff-private.h
+index 0ef51f2f8..6747c9758 100644
+--- a/kernel/kexec/arm64/handoff-private.h
++++ b/kernel/kexec/arm64/handoff-private.h
+@@ -8,6 +8,20 @@
+ #define KEXEC_ARM64_TABLE_OFFSET 0x2000
+ #define KEXEC_ARM64_VECTOR_OFFSET 0x6000
+ #define KEXEC_ARM64_MEMORY_SIZE 0x10000
++/* Spare bytes past the sixteenth vector entry: where the handoff leaves the
++ * UART base the fallback vectors report on (zero parks them silently). */
++#define KEXEC_ARM64_VECTOR_UART 0x7f8
++/* Software-step budget and the steps taken so far: with a budget the handoff
++ * single-steps the new OS and the vectors report where it got to. */
++#define KEXEC_ARM64_VECTOR_BUDGET 0x7f0
++#define KEXEC_ARM64_VECTOR_COUNT 0x7e8
++/* Breakpoint hits to let through before reporting, and the instruction the
++ * breakpoint replaced: a site on a path taken more than once is only
++ * interesting on a later pass, so the vectors emulate the replaced
++ * instruction and return until the wanted hit arrives. Only "mrs x8,
++ * currentel" is emulated; any other opcode reports on the first hit. */
++#define KEXEC_ARM64_VECTOR_SKIP 0x7e0
++#define KEXEC_ARM64_VECTOR_OPCODE 0x7d8
+ 
+ #define KEXEC_ARM64_PC_OFFSET 8
+ #define KEXEC_ARM64_LEVEL_OFFSET 4
+@@ -112,6 +126,7 @@ extern int kexec_arm64_el2_select(kexec_plan*plan,const kexec_arm64_mmu*mmu,bool
+ extern int kexec_arm64_el2_validate(kexec_arm64_handoff*handoff,const kexec_arm64_mmu*mmu,const kexec_arm64_el2_registers*el2);
+ 
+ extern const uint8_t kexec_arm64_trampoline_start[],kexec_arm64_trampoline_end[];
++extern const uint8_t kexec_arm64_fault_vectors_start[],kexec_arm64_fault_vectors_end[];
+ extern noreturn void kexec_arm64_install(uint64_t root,uint64_t entry,uint64_t control);
+ 
+ #endif
+diff --git a/kernel/kexec/arm64/prepare.c b/kernel/kexec/arm64/prepare.c
+index 7a2a8247b..b857517ef 100644
+--- a/kernel/kexec/arm64/prepare.c
++++ b/kernel/kexec/arm64/prepare.c
+@@ -2,6 +2,8 @@
+ 
+ #define TAG "kexec-arm64"
+ #include"handoff-private.h"
++#include<kernel/core/cmdline.h>
++#include<stdlib.h>
+ #include"psci-entry-private.h"
+ #include<kernel/mm/arm64-stage1.h>
+ 
+@@ -40,12 +42,218 @@ static void identity_table(kexec_arm64_handoff*handoff){
+ 	}
+ }
+ 
++/* A loader that never writes VBAR leaves the firmware's own vectors in place;
++ * after the handoff those are gone, so report the exception on this UART
++ * instead of letting the machine spin on an unmapped base. Zero parks quietly. */
++static uint64_t vector_uart;
++REGISTER_CMDLINE(kexec_vector_uart){
++	.key="kexec_vector_uart=",
++	.type=cmd_cb_unsigned,
++	.target.ptr=&vector_uart,
++	.val_len=sizeof(vector_uart),
++	.min.uint64=0,
++	.max.uint64=UINT64_MAX,
++};
++
++/* Self-test: hand control to an address that cannot be fetched, so the
++ * fallback vectors have to report. Only useful while bringing them up. */
++static bool entry_fault;
++REGISTER_CMDLINE(kexec_entry_fault){
++	.key="kexec_entry_fault",
++	.type=cmd_cb_bool,
++	.target.boolean=&entry_fault,
++	.val_len=sizeof(entry_fault),
++};
++
++/* The loader is relocated afresh on every boot, so a breakpoint is placed
++ * relative to where it resumes (its x30) rather than at a fixed address. */
++static bool brk_link;
++REGISTER_CMDLINE(kexec_brk_link){
++	.key="kexec_brk_link",
++	.type=cmd_cb_bool,
++	.target.boolean=&brk_link,
++	.val_len=sizeof(brk_link),
++};
++
++static uint64_t brk_link_offset;
++REGISTER_CMDLINE(kexec_brk_link_offset){
++	.key="kexec_brk_link_offset=",
++	.type=cmd_cb_unsigned,
++	.target.ptr=&brk_link_offset,
++	.val_len=sizeof(brk_link_offset),
++	.min.uint64=0,
++	.max.uint64=UINT64_MAX,
++};
++
++/* An address in the new OS to replace with a breakpoint: the fallback
++ * vectors then report whether execution ever reaches it. */
++static uint64_t brk_at;
++REGISTER_CMDLINE(kexec_brk_at){
++	.key="kexec_brk_at=",
++	.type=cmd_cb_unsigned,
++	.target.ptr=&brk_at,
++	.val_len=sizeof(brk_at),
++	.min.uint64=0,
++	.max.uint64=UINT64_MAX,
++};
++
++/* Breakpoint hits to let through before the vectors report. A helper the
++ * loader calls several times is only interesting on a later call; the
++ * vectors emulate the replaced instruction for the earlier ones. */
++static uint64_t brk_skip;
++REGISTER_CMDLINE(kexec_brk_skip){
++	.key="kexec_brk_skip=",
++	.type=cmd_cb_unsigned,
++	.target.ptr=&brk_skip,
++	.val_len=sizeof(brk_skip),
++	.min.uint64=0,
++	.max.uint64=UINT64_MAX,
++};
++
++/* Where a breakpoint paints instead of trapping. Once the loader switches to
++ * its own page tables the fallback vectors are unreachable and a brk is
++ * silent, but the framebuffer stays mapped (the loader draws on it), so the
++ * screen is the only channel left: the site is overwritten with a loop that
++ * fills the scanout white and parks. Must be 64 KiB aligned. */
++static uint64_t brk_paint;
++REGISTER_CMDLINE(kexec_brk_paint){
++	.key="kexec_brk_paint=",
++	.type=cmd_cb_unsigned,
++	.target.ptr=&brk_paint,
++	.val_len=sizeof(brk_paint),
++	.min.uint64=0,
++	.max.uint64=UINT64_MAX,
++};
++
++/* Where a breakpoint writes 'Z' sixteen times instead of trapping. Same idea
++ * as painting, but the console log is easier to read than the screen and the
++ * UART is known to work: the fallback vectors report through it. Must be
++ * below 0x10000 (one MOVZ builds the address). */
++static uint64_t brk_uart;
++REGISTER_CMDLINE(kexec_brk_uart){
++	.key="kexec_brk_uart=",
++	.type=cmd_cb_unsigned,
++	.target.ptr=&brk_uart,
++	.val_len=sizeof(brk_uart),
++	.min.uint64=0,
++	.max.uint64=0xffff,
++};
++
++/* A trace through the loader that leaves it running: "CAVE,SITE,SITE,..."
++ * (offsets from the loader's resume point). Each site becomes a branch to a
++ * stub in the cave (padding at the end of the loader's .text, which stays
++ * mapped in every context) that prints one letter, A for the first site, with
++ * translation briefly off, replays the displaced instruction and branches
++ * back. Sites must hold no PC-relative instruction. */
++static char trace_spec[256];
++REGISTER_CMDLINE(kexec_trace){
++	.key="kexec_trace=",
++	.type=cmd_cb_str,
++	.target.ptr=trace_spec,
++	.val_len=sizeof(trace_spec),
++};
++
++#define TRACE_COMMON_WORDS 12U
++#define TRACE_PROBE_WORDS 8U
++#define TRACE_MAX_SITES 8U
++
++static uint32_t branch_to(uint64_t from,uint64_t to,uint32_t opcode){
++	return opcode|(uint32_t)(((int64_t)(to-from)>>2)&0x3ffffff);
++}
++
++static void install_trace(uint64_t link,uint64_t uart){
++	uint64_t offsets[1+TRACE_MAX_SITES];
++	size_t count=0;
++	const char*at=trace_spec;
++	while(*at&&count<ARRAY_SIZE(offsets)){
++		char*end;
++		offsets[count++]=strtoull(at,&end,0);
++		if(end==at)break;
++		at=*end==','?end+1:end;
++	}
++	if(count<2){
++		log_warn("kexec_trace needs a cave and at least one site");
++		return;
++	}
++	uint64_t cave=link+offsets[0];
++	uint32_t*common=(void*)mm_phys_to_virt((uintn_t)cave);
++	const uint32_t body[TRACE_COMMON_WORDS]={
++		UINT32_C(0xd5381001), /* mrs x1,sctlr_el1 */
++		UINT32_C(0x927ff822), /* bic x2,x1,#1 */
++		UINT32_C(0xd5181002), /* msr sctlr_el1,x2 */
++		UINT32_C(0xd5033fdf), /* isb */
++		UINT32_C(0xd2800002)|(uint32_t)((uart&0xffff)<<5), /* movz x2,#uart */
++		UINT32_C(0xb9000040), /* str w0,[x2] */
++		UINT32_C(0xd5181001), /* msr sctlr_el1,x1 */
++		UINT32_C(0xd5033fdf), /* isb */
++		UINT32_C(0xd65f03c0), /* ret */
++		UINT32_C(0xd503201f),UINT32_C(0xd503201f),UINT32_C(0xd503201f),
++	};
++	memcpy(common,body,sizeof(body));
++	for(size_t i=1;i<count;i++){
++		uint64_t site=link+offsets[i];
++		uint64_t probe=cave+TRACE_COMMON_WORDS*4+(i-1)*TRACE_PROBE_WORDS*4;
++		uint32_t*code=(void*)mm_phys_to_virt((uintn_t)probe);
++		uint32_t*patched=(void*)mm_phys_to_virt((uintn_t)site);
++		uint32_t displaced=*patched;
++		code[0]=UINT32_C(0xa9be07e0); /* stp x0,x1,[sp,#-32]! */
++		code[1]=UINT32_C(0xa9017be2); /* stp x2,x30,[sp,#16] */
++		code[2]=UINT32_C(0x52800000)|(uint32_t)(('A'+i-1)<<5); /* movz w0,#letter */
++		code[3]=branch_to(probe+12,cave,UINT32_C(0x94000000)); /* bl common */
++		code[4]=UINT32_C(0xa9417be2); /* ldp x2,x30,[sp,#16] */
++		code[5]=UINT32_C(0xa8c207e0); /* ldp x0,x1,[sp],#32 */
++		code[6]=displaced;
++		code[7]=branch_to(probe+28,site+4,UINT32_C(0x14000000)); /* b site+4 */
++		*patched=branch_to(site,probe,UINT32_C(0x14000000));
++		cache_wb_data(code,TRACE_PROBE_WORDS*4);
++		cache_inv_ins(code,TRACE_PROBE_WORDS*4);
++		cache_wb_data(patched,4);
++		cache_inv_ins(patched,4);
++		log_info("trace %c at %#llx (link+%#llx) displaces %08x",(char)('A'+i-1),
++			(unsigned long long)site,(unsigned long long)offsets[i],displaced);
++	}
++	cache_wb_data(common,sizeof(body));
++	cache_inv_ins(common,sizeof(body));
++}
++
++/* Bytes of the loader's resume point to dump: with no debugger on the far
++ * side of the handoff, reading its code out of the log is how its next moves
++ * get disassembled. */
++static uint64_t entry_dump;
++REGISTER_CMDLINE(kexec_entry_dump){
++	.key="kexec_entry_dump=",
++	.type=cmd_cb_unsigned,
++	.target.ptr=&entry_dump,
++	.val_len=sizeof(entry_dump),
++	.min.uint64=0,
++	.max.uint64=65536,
++};
++
++/* Steps to let the new OS take before the vectors report where it is. */
++static uint64_t step_budget;
++REGISTER_CMDLINE(kexec_entry_step){
++	.key="kexec_entry_step=",
++	.type=cmd_cb_unsigned,
++	.target.ptr=&step_budget,
++	.val_len=sizeof(step_budget),
++	.min.uint64=0,
++	.max.uint64=UINT64_MAX,
++};
++
+ static void physical_vectors(kexec_arm64_handoff*handoff){
+-	uint32_t*vectors=mm_pinned_data(handoff->memory)+KEXEC_ARM64_VECTOR_OFFSET;
++	uint8_t*vectors=mm_pinned_data(handoff->memory)+KEXEC_ARM64_VECTOR_OFFSET;
+ 	/* A temporary physical VBAR must not branch into the discarded host.
+-	 * Each unexpected vector parks locally until the new OS replaces VBAR. */
++	 * Each unexpected vector reports and then parks locally. */
++	size_t size=kexec_arm64_fault_vectors_end-kexec_arm64_fault_vectors_start;
++	if(size&&size<=PAGE_SIZE){
++		memcpy(vectors,kexec_arm64_fault_vectors_start,size);
++		memcpy(vectors+KEXEC_ARM64_VECTOR_UART,&vector_uart,sizeof(vector_uart));
++		memcpy(vectors+KEXEC_ARM64_VECTOR_BUDGET,&step_budget,sizeof(step_budget));
++		memzero(vectors+KEXEC_ARM64_VECTOR_COUNT,sizeof(uint64_t));
++		return;
++	}
+ 	for(unsigned slot=0;slot<16;slot++){
+-		uint32_t*entry=vectors+slot*32;
++		uint32_t*entry=(uint32_t*)vectors+slot*32;
+ 		entry[0]=UINT32_C(0xd503205f); /* wfe */
+ 		entry[1]=UINT32_C(0x17ffffff); /* b .-4 */
+ 	}
+@@ -179,6 +387,10 @@ noreturn void kexec_arm64_enter(kexec_arm64_handoff*handoff){
+ 	PANIC_IF(!supported_environment(kexec_plan_target(plan)),"physical handoff environment changed after preparation");
+ 	kexec_arm64_control*control=mm_pinned_data(handoff->memory)+KEXEC_ARM64_DATA_OFFSET;
+ 	control->target=*kexec_plan_target(plan);
++	if(entry_fault){
++		control->target.pc=UINT64_C(0xdead0000);
++		control->target.physical_pc=UINT64_C(0xdead0000);
++	}
+ 	control->mmu=handoff->mmu;
+ 	control->el2=handoff->el2;
+ 	control->psci=handoff->psci_bsp;
+@@ -186,10 +398,91 @@ noreturn void kexec_arm64_enter(kexec_arm64_handoff*handoff){
+ 		control->mmu.sctlr=KEXEC_ARM64_SCTLR_MMU_OFF;
+ 		__asm__ volatile("mrs %0,mair_el1":"=r"(control->mmu.mair));
+ 	}
++	/* What the new OS resumes into: a continuation lands in firmware glue,
++	 * and reading it back is the only way to tell a sane landing from a
++	 * stale one once the machine has changed hands. */
++	uint64_t landing=control->target.translated?control->target.physical_pc:control->target.pc;
++	if(landing){
++		const uint32_t*code=(const void*)mm_phys_to_virt((uintn_t)landing);
++		log_info("entry code at %#llx: %08x %08x %08x %08x %08x %08x",
++			(unsigned long long)landing,code[0],code[1],code[2],code[3],code[4],code[5]);
++	}
++	/* A continuation that lands on a firmware stub returns through x30:
++	 * that is where the loader itself resumes. */
++	uint64_t link=control->target.registers[30];
++	if(link&&landing){
++		const uint32_t*code=(const void*)mm_phys_to_virt((uintn_t)link);
++		log_info("entry link %#llx: %08x %08x %08x %08x, x0 %#llx",
++			(unsigned long long)link,code[0],code[1],code[2],code[3],
++			(unsigned long long)control->target.registers[0]);
++	}
++	if(trace_spec[0]&&link&&vector_uart)install_trace(link,vector_uart);
++	if(!brk_at&&brk_link&&link)brk_at=link+brk_link_offset;
++	uint64_t dump_from=brk_at?brk_at:link;
++	if(dump_from&&entry_dump){
++		const uint8_t*bytes=(const void*)mm_phys_to_virt((uintn_t)dump_from);
++		for(uint64_t at=0;at<entry_dump;at+=32){
++			char line[80];
++			for(unsigned i=0;i<32;i++){
++				static const char digits[]="0123456789abcdef";
++				line[i*2]=digits[bytes[at+i]>>4];
++				line[i*2+1]=digits[bytes[at+i]&15];
++			}
++			line[64]=0;
++			log_info("LINKDUMP %#llx %s",(unsigned long long)(dump_from+at),line);
++		}
++	}
++	if(brk_at){
++		uint32_t*site=(void*)mm_phys_to_virt((uintn_t)brk_at);
++		uint32_t replaced=*site;
++		log_info("breakpoint at %#llx replaces %08x, skipping %llu hits",
++			(unsigned long long)brk_at,replaced,(unsigned long long)brk_skip);
++		uint8_t*vectors=mm_pinned_data(handoff->memory)+KEXEC_ARM64_VECTOR_OFFSET;
++		memcpy(vectors+KEXEC_ARM64_VECTOR_SKIP,&brk_skip,sizeof(brk_skip));
++		memcpy(vectors+KEXEC_ARM64_VECTOR_OPCODE,&replaced,sizeof(replaced));
++		if(brk_uart){
++			/* Translation off first: once the loader has switched to its own
++			 * tables the UART may be unmapped, but its code still runs at
++			 * identity addresses, so the PC survives SCTLR.M going to 0. */
++			const uint32_t shout[]={
++				UINT32_C(0xd5381000), /* mrs x0,sctlr_el1 */
++				UINT32_C(0x927ff800), /* bic x0,x0,#1 */
++				UINT32_C(0xd5181000), /* msr sctlr_el1,x0 */
++				UINT32_C(0xd5033fdf), /* isb */
++				UINT32_C(0xd2800000)|(uint32_t)((brk_uart&0xffff)<<5), /* movz x0,#uart */
++				UINT32_C(0x52800b41), /* movz w1,#0x5a ('Z') */
++				UINT32_C(0xd2800202), /* movz x2,#16 */
++				UINT32_C(0xb9000001), /* str w1,[x0] */
++				UINT32_C(0xf1000442), /* subs x2,x2,#1 */
++				UINT32_C(0x54ffffc1), /* b.ne -8 */
++				UINT32_C(0x14000000), /* b . */
++			};
++			memcpy(site,shout,sizeof(shout));
++			cache_wb_data(site,sizeof(shout));
++			cache_inv_ins(site,sizeof(shout));
++		}else if(brk_paint){
++			const uint32_t paint[]={
++				UINT32_C(0xd2a00000)|(uint32_t)(((brk_paint>>16)&0xffff)<<5), /* movz x0,#hi,lsl #16 */
++				UINT32_C(0x12800001), /* movn w1,#0 */
++				UINT32_C(0xd2900002), /* movz x2,#0x8000 */
++				UINT32_C(0xb8004401), /* str w1,[x0],#4 */
++				UINT32_C(0xf1000442), /* subs x2,x2,#1 */
++				UINT32_C(0x54ffffc1), /* b.ne -8 */
++				UINT32_C(0x14000000), /* b . */
++			};
++			memcpy(site,paint,sizeof(paint));
++			cache_wb_data(site,sizeof(paint));
++			cache_inv_ins(site,sizeof(paint));
++		}else{
++			*site=UINT32_C(0xd4200080); /* brk #4 */
++			cache_wb_data(site,sizeof(*site));
++			cache_inv_ins(site,sizeof(*site));
++		}
++	}
+ 	/* The last word before the machine changes hands. */
+ 	log_info("entering EL%u at %#llx",(unsigned)control->target.level,
+ 		(unsigned long long)(control->target.translated?control->target.physical_pc:control->target.pc));
+-	log_verb(
++	log_info(
+ 		"entry pc %#llx sp %#llx sctlr %#llx ttbr0 %#llx tcr %#llx vbar %#llx, %zu retained resources, %zu staged segments",
+ 		(unsigned long long)control->target.pc,(unsigned long long)control->target.sp,
+ 		(unsigned long long)control->mmu.sctlr,(unsigned long long)control->mmu.ttbr0,
+diff --git a/kernel/kexec/arm64/trampoline.S b/kernel/kexec/arm64/trampoline.S
+index 1cffb07f5..f6d225a95 100644
+--- a/kernel/kexec/arm64/trampoline.S
++++ b/kernel/kexec/arm64/trampoline.S
+@@ -155,6 +155,15 @@ DECL_ASM_FUNC(kexec_arm64_trampoline_start)
+ 	b .Lmove
+ 
+ .Lrestore:
++	adr x1, kexec_arm64_trampoline_start
++	ldr x1, [x1, #(KEXEC_ARM64_VECTOR_OFFSET+KEXEC_ARM64_VECTOR_UART)]
++	cbz x1, .Lno_restore_mark
++.Lrestore_mark_wait:
++	ldr w2, [x1, #0x18]
++	tbnz w2, #5, .Lrestore_mark_wait
++	mov w2, #82
++	str w2, [x1]
++.Lno_restore_mark:
+ 	ldr w1, [x19, #KEXEC_ARM64_LEVEL_OFFSET]
+ 	cmp w1, #KEXEC_ARM64_EL2
+ 	b.eq .Lrestore_el2
+@@ -187,6 +196,34 @@ DECL_ASM_FUNC(kexec_arm64_trampoline_start)
+ 	ldr x1, [x19, #KEXEC_ARM64_NZCV_OFFSET]
+ 	mov x2, #KEXEC_ARM64_SPSR_EL1H
+ 	orr x1, x1, x2
++	/* With a step budget, return with PSTATE.SS set and debug exceptions
++	 * unmasked so the fallback vectors can follow the new OS instruction by
++	 * instruction. */
++	adr x3, kexec_arm64_trampoline_start
++	add x3, x3, #KEXEC_ARM64_VECTOR_OFFSET
++	ldr x4, [x3, #KEXEC_ARM64_VECTOR_BUDGET]
++	cbz x4, .Lno_step
++	orr x1, x1, #(1<<21)
++	bic x1, x1, #(1<<9)
++	mrs x5, mdscr_el1
++	orr x5, x5, #1
++	msr mdscr_el1, x5
++	isb
++.Lno_step:
++	/* The fallback vectors count their hits in TPIDR_EL0: the control memory
++	 * they live in is handed over read-only, and an EL1 loader has no use
++	 * for an EL0 thread pointer. */
++	msr tpidr_el0, xzr
++	/* Breadcrumb: the last thing the handoff does before the new OS runs.
++	 * Translations are off here, so the UART is reached physically. */
++	ldr x5, [x3, #KEXEC_ARM64_VECTOR_UART]
++	cbz x5, .Lno_mark
++.Lmark_wait:
++	ldr w6, [x5, #0x18]
++	tbnz w6, #5, .Lmark_wait
++	mov w6, #69
++	str w6, [x5]
++.Lno_mark:
+ 	msr spsr_el1, x1
+ 	b .Ltarget_stack
+ 
+@@ -311,3 +348,141 @@ DECL_ASM_FUNC(kexec_arm64_trampoline_start)
+ END_ASM_FUNC(kexec_arm64_trampoline_start)
+ DECL_ASM_VAR(kexec_arm64_trampoline_end)
+ END_ASM_VAR(kexec_arm64_trampoline_end)
++
++/*
++ * The fallback vectors the handoff installs when the new OS inherits VBAR
++ * from the firmware and never writes its own (Windows' boot loader does
++ * exactly that). Without them the first exception lands on whatever sits at
++ * the inherited base -- usually address zero -- and the machine spins with no
++ * output at all. Each entry reports its slot, ESR, ELR and FAR on the UART
++ * whose base the handoff stored at KEXEC_ARM64_VECTOR_UART, then parks.
++ * The code runs with no stack and is position independent; it turns
++ * translations off first, so its own identity-mapped page stays reachable.
++ */
++.balign 2048
++DECL_ASM_VAR(kexec_arm64_fault_vectors_start)
++.set vector_slot, 0
++.rept 16
++	.balign 128
++	stp x19, x20, [sp, #-16]!
++	mov x20, #vector_slot
++	b .Lfault_report
++	.set vector_slot, vector_slot+1
++.endr
++	.balign 2048
++.Lfault_report:
++	stp x21, x22, [sp, #-16]!
++	stp x23, x24, [sp, #-16]!
++	stp x25, x26, [sp, #-16]!
++	stp x27, x28, [sp, #-16]!
++	stp x29, x30, [sp, #-16]!
++	stp x0, x1, [sp, #-16]!
++	mrs x21, esr_el1
++	mrs x22, elr_el1
++	mrs x23, far_el1
++	adr x19, kexec_arm64_fault_vectors_start
++	ldr x25, [x19, #KEXEC_ARM64_VECTOR_UART]
++	mrs x29, tpidr_el0
++	/* A software step from this exception level means the budget is running;
++	 * spend one and go back for the next instruction. */
++	lsr x24, x21, #26
++	cmp x24, #0x3c
++	b.eq .Lfault_brk
++	cmp x24, #0x33
++	b.ne .Lfault_print
++	ldr x26, [x19, #KEXEC_ARM64_VECTOR_BUDGET]
++	add x29, x29, #1
++	msr tpidr_el0, x29
++	cmp x29, x26
++	b.hs .Lfault_print
++	mrs x28, spsr_el1
++	orr x28, x28, #(1<<21)
++	bic x28, x28, #(1<<9)
++	msr spsr_el1, x28
++	b .Lfault_resume
++/* A breakpoint on a site the loader passes more than once: let the first
++ * hits through by emulating the instruction the breakpoint replaced. */
++.Lfault_brk:
++	ldr x26, [x19, #KEXEC_ARM64_VECTOR_SKIP]
++	cbz x26, .Lfault_print
++	add x29, x29, #1
++	msr tpidr_el0, x29
++	cmp x29, x26
++	b.hi .Lfault_print
++	ldr w27, [x19, #KEXEC_ARM64_VECTOR_OPCODE]
++	mov w28, #0x4248
++	movk w28, #0xd538, lsl #16
++	cmp w27, w28
++	b.ne .Lfault_print
++	mrs x8, currentel		/* the emulated "mrs x8, currentel" */
++	add x22, x22, #4
++	msr elr_el1, x22
++.Lfault_resume:
++	ldp x0, x1, [sp], #16
++	ldp x29, x30, [sp], #16
++	ldp x27, x28, [sp], #16
++	ldp x25, x26, [sp], #16
++	ldp x23, x24, [sp], #16
++	ldp x21, x22, [sp], #16
++	ldp x19, x20, [sp], #16
++	eret
++.Lfault_print:
++	cbz x25, .Lfault_park
++	mrs x19, sctlr_el1
++	bic x19, x19, #1
++	msr sctlr_el1, x19
++	isb
++	mov x0, x20
++	bl .Lfault_hex
++	mov x0, x21
++	bl .Lfault_hex
++	mov x0, x22
++	bl .Lfault_hex
++	mov x0, x23
++	bl .Lfault_hex
++	mov x0, x29
++	bl .Lfault_hex
++	/* The faulting context's own x0, x1 and x30: which address a helper was
++	 * handed, where its result goes, and who called it. */
++	ldr x0, [sp, #0]
++	bl .Lfault_hex
++	ldr x0, [sp, #8]
++	bl .Lfault_hex
++	ldr x0, [sp, #24]
++	bl .Lfault_hex
++	mov w27, #13
++	bl .Lfault_putc
++	mov w27, #10
++	bl .Lfault_putc
++.Lfault_park:
++	wfe
++	b .Lfault_park
++
++/* w27 = character; x25 = UART base. */
++.Lfault_putc:
++	ldr w24, [x25, #0x18]
++	tbnz w24, #5, .Lfault_putc
++	str w27, [x25]
++	ret
++
++/* x0 = value, printed as a space and sixteen hexadecimal digits. */
++.Lfault_hex:
++	mov x28, x30
++	mov w27, #32
++	bl .Lfault_putc
++	mov x26, #60
++.Lfault_digit:
++	lsr x27, x0, x26
++	and x27, x27, #0xf
++	cmp x27, #9
++	add x27, x27, #48
++	b.le .Lfault_emit
++	add x27, x27, #39
++.Lfault_emit:
++	bl .Lfault_putc
++	subs x26, x26, #4
++	b.ge .Lfault_digit
++	ret x28
++END_ASM_VAR(kexec_arm64_fault_vectors_start)
++DECL_ASM_VAR(kexec_arm64_fault_vectors_end)
++END_ASM_VAR(kexec_arm64_fault_vectors_end)
+-- 
+2.53.0
+
