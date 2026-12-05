@@ -1,0 +1,3 @@
+[submodule "AuxiliaryOS"]
+	path = AuxiliaryOS
+	url = https://github.com/BigfootACA/AuxiliaryOS

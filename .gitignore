@@ -1,0 +1,5 @@
+# Extracted Windows files, IDA databases, logs and screenshots: local only
+/tmp/
+build.log
+__pycache__/
+*.efi
