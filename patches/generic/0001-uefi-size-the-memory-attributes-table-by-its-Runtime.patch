@@ -1,7 +1,7 @@
 From 35d85537f1496f99e35e7fd44743e07d4990b6a0 Mon Sep 17 00:00:00 2001
 From: lateautumn233 <lateautumn233@foxmail.com>
 Date: Sun, 6 Dec 2026 06:40:30 +1100
-Subject: [PATCH 1/7] uefi: size the memory attributes table by its Runtime
+Subject: [PATCH 1/9] uefi: size the memory attributes table by its Runtime
  entries
 
 The table lists only Runtime code and data, but its capacity followed the

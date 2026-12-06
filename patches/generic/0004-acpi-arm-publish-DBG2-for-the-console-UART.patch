@@ -1,7 +1,7 @@
 From 03de67173f03f485fa017ea7590dd8a62beca982 Mon Sep 17 00:00:00 2001
 From: lateautumn233 <lateautumn233@foxmail.com>
 Date: Sun, 6 Dec 2026 06:40:30 +1100
-Subject: [PATCH 4/7] acpi/arm: publish DBG2 for the console UART
+Subject: [PATCH 4/9] acpi/arm: publish DBG2 for the console UART
 
 Windows requires a debug port table; without DBG2 the kernel finds no KD
 transport. Describe the SPCR console, as virtual machine firmware does.

@@ -1,7 +1,7 @@
-From f8526f6e0e0e1383abc30e47b065b1878899a459 Mon Sep 17 00:00:00 2001
+From 541b216b0497a5259af7939ec571f55ed639b6f5 Mon Sep 17 00:00:00 2001
 From: lateautumn233 <lateautumn233@foxmail.com>
 Date: Sun, 6 Dec 2026 06:40:30 +1100
-Subject: [PATCH 10/12] uefi/arm64: share a PL011 console through an emulated
+Subject: [PATCH 12/14] uefi/arm64: share a PL011 console through an emulated
  window (crosvm, QEMU)
 
 Loaders drive the SPCR UART directly (Windows EMS). Besides the GENI engine

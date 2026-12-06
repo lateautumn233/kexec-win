@@ -1,7 +1,7 @@
-From 921cc6ee22edac2d12850c8621f378d58ee62e00 Mon Sep 17 00:00:00 2001
+From ce1dc517da9297c7e34e0244b6e0813a77273679 Mon Sep 17 00:00:00 2001
 From: lateautumn233 <lateautumn233@foxmail.com>
 Date: Sun, 6 Dec 2026 06:40:30 +1100
-Subject: [PATCH 13/14] debug: kexec/arm64 handoff diagnostics (not for
+Subject: [PATCH 15/16] debug: kexec/arm64 handoff diagnostics (not for
  upstream)
 
 Reporting fallback vectors (kexec_vector_uart=, single-step budget

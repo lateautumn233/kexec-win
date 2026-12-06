@@ -1,7 +1,7 @@
 From 10052c580a093ced8817ee4c9d90566e72483771 Mon Sep 17 00:00:00 2001
 From: lateautumn233 <lateautumn233@foxmail.com>
 Date: Sun, 6 Dec 2026 06:40:30 +1100
-Subject: [PATCH 5/7] kexec/arm64: default VBAR to the handoff vectors
+Subject: [PATCH 5/9] kexec/arm64: default VBAR to the handoff vectors
 
 A loader that never set VBAR still points at the discarded host's vectors;
 park it on the handoff page's local vectors instead.

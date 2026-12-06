@@ -348,3 +348,19 @@ SVAM @0x1b384 → 若失败走描述符清理）→ phase 2 → `BlArchKernelSet
   元兇：`configuration.c` `memory_attributes_locked()` 以**整份映射描述子數**決定 MAT 容量，winload 載入映像後描述子 >~204 條，
   EBS 前 refresh 就重配 MAT。是否觸發取決於碎片程度，所以看起來偶發／和 crosvm 版本相關。
 - 修正：先快照到 malloc 暫存，MAT 只按 runtime code/data 條目數（+32 餘量）配置，只拷 runtime 條目。修後整個開機 runtime 區域零變動，WinPE 正常開機。
+
+## 2026-12-06 開機選單直接列出 VHDX 裡的 Windows（補丁 0008、0009）
+
+- AuxOS 開機選單（desktop-session `--bootmenu` → bootmenu `--startup`，項目由 bootmgrd 提供）本來就有 UEFI 後端：
+  掃 FAT 分割區上的 `/EFI/Microsoft/Boot/bootmgfw.efi`，執行時 bootmgrd 自建 native Runtime（reserve order 12，
+  跟 winboot 的 `efi create --pages 4096 --execution native` 相同）。缺的只是 VHDX 的 ESP 在開機時不存在。
+- `vhdmap --scan[=DIR] [--depth N]`：列 `/dev` 區塊裝置（跳過 dm-*），讀區塊 0 做 `f2fs_probe()`（0x400 處 magic）
+  再 `f2fs_mount()` 驗證，從 DIR（預設 `/`）往下 N 層（預設 2）找 `*.vhdx` 逐一映射；讀不了的目錄略過。
+  不用 GPT 類型判定：f2fs 沒有專屬 GUID（bootdisk.img 的 f2fs 分割區是 Microsoft Basic Data，手機 userdata 是廠商 GUID）。
+  esysmgr 單次服務 `vhdmap.yaml` 在 bootmgrd 之前跑。
+- 選單項目原本顯示 `dm-02 /EFI/Microsoft/Boot/bootmgfw.efi`；vhdmap 把來源寫在 `/run/vhdmap/dm-N`，
+  bootmenu 掃到 dm 盤上的分割區就改顯示 `vda2 /vhd/pe.vhdx`。實測 `bootmenu --list`：
+  `UEFI  windows:dm-02  Windows Boot Manager  vda2 /vhd/pe.vhdx`。
+- 不設預選：選單預設仍是 AuxiliaryOS、倒數 10 秒。
+- 注意：AuxOS 自己的 window-manager/desktop-shell 在 crosvm 上會反覆崩潰（12-05 未打補丁時就有），
+  所以從 App 直接開 VM 看到的常是空桌面；選單只在開機時出現一次。

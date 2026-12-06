@@ -6,6 +6,10 @@ AuxOS 自帶 UEFI 執行環境，ExitBootServices 被實作成 kexec continuatio
 
 目前的測試環境是 DroidVM（手機上的 Gunyah + crosvm）裡的 arm64 虛擬機，WinPE 能開到桌面。
 
+開機後 AuxOS 會自動映射 f2fs 分割區上的 VHDX；開機選單會列出其中的「Windows Boot Manager」，
+並註明它來自哪個 VHDX（例如 `vda2 /vhd/pe.vhdx`）。選它時 bootmgrd 會在 native EFI Runtime 裡執行 Windows Boot Manager，
+做法和 `tools/auxvm.py winboot` 的手動流程相同（從選單點選這一步尚未實測；手動流程已驗證可開到 WinPE 桌面）。
+
 ## 目錄
 
 | 路徑 | 內容 |

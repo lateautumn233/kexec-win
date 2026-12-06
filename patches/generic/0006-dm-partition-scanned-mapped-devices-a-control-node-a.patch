@@ -1,7 +1,7 @@
 From 20d51687d6eb433bc8340bbe755d90ad78aa631b Mon Sep 17 00:00:00 2001
 From: lateautumn233 <lateautumn233@foxmail.com>
 Date: Sun, 6 Dec 2026 06:40:30 +1100
-Subject: [PATCH 6/7] dm: partition-scanned mapped devices, a control node and
+Subject: [PATCH 6/9] dm: partition-scanned mapped devices, a control node and
  vhdmap
 
 dm_create_flags() can ask for a partition scan (a mapped device holding a
